@@ -1,0 +1,54 @@
+name: Build DiskWatch Windows App
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build & Publish Windows Executable
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore Dependencies
+        run: dotnet restore DiskWatch.csproj
+
+      - name: Build Project (Release)
+        run: dotnet build DiskWatch.csproj -c Release --no-restore
+
+      - name: Publish Windows x64 (Framework Dependent)
+        run: |
+          dotnet publish DiskWatch.csproj -c Release -r win-x64 --self-contained false /p:PublishSingleFile=true /p:IncludeNativeLibrariesForSelfExtract=true -o publish/win-x64-dependent
+
+      - name: Publish Windows x64 (Self-Contained Portable)
+        run: |
+          dotnet publish DiskWatch.csproj -c Release -r win-x64 --self-contained true /p:PublishSingleFile=true /p:IncludeNativeLibrariesForSelfExtract=true -o publish/win-x64-portable
+
+      - name: Compress Build Artifacts
+        shell: powershell
+        run: |
+          Compress-Archive -Path publish/win-x64-dependent/* -DestinationPath DiskWatch-win-x64-dependent.zip
+          Compress-Archive -Path publish/win-x64-portable/* -DestinationPath DiskWatch-win-x64-portable.zip
+
+      - name: Upload Dependent Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DiskWatch-win-x64-dependent
+          path: DiskWatch-win-x64-dependent.zip
+
+      - name: Upload Portable Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DiskWatch-win-x64-portable
+          path: DiskWatch-win-x64-portable.zip

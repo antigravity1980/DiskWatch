@@ -1,0 +1,12 @@
+## Ignore Visual Studio / .NET build artifacts
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+## Local Settings
+*.settings.json
+DiskWatch.settings.json
