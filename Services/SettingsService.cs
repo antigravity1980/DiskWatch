@@ -7,12 +7,11 @@ public sealed class AppSettings
 {
     public string Language { get; set; } = "ru-RU";
     public bool ShowInTray { get; set; } = true;
+    public string SelectedTrayDiskSerial { get; set; } = "auto_min";
 }
 
 public sealed class SettingsService
 {
-    // Keep the portable application's preferences beside the executable.
-    // If this directory is read-only, saving simply becomes unavailable.
     private readonly string _path = Path.Combine(AppContext.BaseDirectory, "DiskWatch.settings.json");
 
     public AppSettings Load()
@@ -28,6 +27,6 @@ public sealed class SettingsService
             Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
             File.WriteAllText(_path, JsonSerializer.Serialize(settings));
         }
-        catch { /* Settings are optional; do not interrupt monitoring. */ }
+        catch { /* Settings optional */ }
     }
 }

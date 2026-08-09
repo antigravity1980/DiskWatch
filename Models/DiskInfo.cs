@@ -8,19 +8,20 @@ public sealed class VolumeInfo
     public string TotalSize { get; init; } = "";
     public double FreePercentage { get; init; }
     public string DisplayText => string.IsNullOrWhiteSpace(Label) 
-        ? $"{Letter} ({FreeSpace} free of {TotalSize})"
-        : $"{Letter} [{Label}] ({FreeSpace} free of {TotalSize})";
+        ? $"{Letter} ({FreeSpace} свободно из {TotalSize})"
+        : $"{Letter} [{Label}] ({FreeSpace} свободно из {TotalSize})";
 }
 
 public sealed class DiskInfo
 {
+    public string DeviceId { get; init; } = "";
     public string Name { get; init; } = "—";
     public string SerialNumber { get; init; } = "—";
     public string Status { get; init; } = "Healthy";
     public string TypeBadge { get; init; } = "SSD";
     public string Capacity { get; init; } = "—";
-    public int? HealthPercent { get; init; }
-    public string HealthDisplay { get; init; } = "—";
+    public int HealthPercent { get; init; } = 100;
+    public string HealthDisplay { get; init; } = "100%";
     public string HealthColor { get; init; } = "#00E676";
     public string Temperature { get; init; } = "—";
     public int? TemperatureValue { get; init; }
@@ -30,6 +31,7 @@ public sealed class DiskInfo
     public string ErrorSummary { get; init; } = "—";
     public List<VolumeInfo> Volumes { get; init; } = [];
     public bool HasVolumes => Volumes.Count > 0;
+    public string TrayOptionText => $"{Name} ({HealthPercent}%)";
 }
 
 public sealed class DiskSnapshot

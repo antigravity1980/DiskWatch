@@ -6,6 +6,12 @@ using DiskWatch.Services;
 
 namespace DiskWatch.ViewModels;
 
+public sealed class TrayOptionItem
+{
+    public string Serial { get; init; } = "auto_min";
+    public string DisplayText { get; init; } = "";
+}
+
 public sealed class MainViewModel : INotifyPropertyChanged
 {
     private readonly SettingsService _settingsService;
@@ -16,22 +22,26 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private bool _showInTray;
     private string _language;
     private bool _isLoading;
+    private string _selectedTrayDiskSerial = "auto_min";
 
     public event PropertyChangedEventHandler? PropertyChanged;
     public event EventHandler<bool>? TrayVisibilityChanged;
     public event EventHandler<string>? LanguageChanged;
+    public event EventHandler<List<DiskInfo>>? DisksUpdated;
 
     public ObservableCollection<DiskInfo> Disks { get; } = [];
+    public ObservableCollection<TrayOptionItem> TrayOptions { get; } = [];
     public Strings Strings { get; } = new();
     public RelayCommand RefreshCommand { get; }
 
     public MainViewModel(SettingsService settingsService, DiskProbeService probe)
     {
-        _settingsService = settingsService; 
-        _probe = probe; 
+        _settingsService = settingsService;
+        _probe = probe;
         _settings = settingsService.Load();
-        _language = _settings.Language; 
-        _showInTray = _settings.ShowInTray; 
+        _language = _settings.Language;
+        _showInTray = _settings.ShowInTray;
+        _selectedTrayDiskSerial = _settings.SelectedTrayDiskSerial ?? "auto_min";
         Strings.SetLanguage(_language);
         RefreshCommand = new RelayCommand(RefreshAsync, () => !IsLoading);
         StatusText = _language.StartsWith("ru") ? "Готово к проверке." : "Ready to check.";
@@ -58,6 +68,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _language = value;
             _settings.Language = value;
             Strings.SetLanguage(value);
+            RebuildTrayOptions();
             Save();
             OnChanged();
             LanguageChanged?.Invoke(this, value);
@@ -79,6 +90,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    public string SelectedTrayDiskSerial
+    {
+        get => _selectedTrayDiskSerial;
+        set
+        {
+            if (_selectedTrayDiskSerial == value) return;
+            _selectedTrayDiskSerial = value;
+            _settings.SelectedTrayDiskSerial = value;
+            Save();
+            OnChanged();
+            DisksUpdated?.Invoke(this, Disks.ToList());
+        }
+    }
+
     public string StatusText { get => _statusText; private set { _statusText = value; OnChanged(); } }
     public string TrimText { get => _trimText; private set { _trimText = value; OnChanged(); } }
 
@@ -86,25 +111,57 @@ public sealed class MainViewModel : INotifyPropertyChanged
     {
         if (IsLoading) return;
         IsLoading = true;
-        StatusText = _language.StartsWith("ru") ? "Чтение данных оборудования…" : "Reading hardware data…";
+        bool isRu = _language.StartsWith("ru");
+        StatusText = isRu ? "Чтение данных оборудования…" : "Reading hardware data…";
         try
         {
-            var snapshot = await _probe.ReadAsync(CancellationToken.None);
+            var snapshot = await _probe.ReadAsync(isRu, CancellationToken.None);
             Disks.Clear();
             foreach (var disk in snapshot.Disks) Disks.Add(disk);
+            
+            RebuildTrayOptions();
             TrimText = snapshot.TrimStatus;
+            
             StatusText = snapshot.Disks.Count > 0
-                ? (_language.StartsWith("ru") ? $"Найдено дисков: {snapshot.Disks.Count}." : $"Disks found: {snapshot.Disks.Count}.")
-                : (_language.StartsWith("ru") ? "Диски не обнаружены." : "No disks detected.");
+                ? (isRu ? $"Найдено дисков: {snapshot.Disks.Count}." : $"Disks found: {snapshot.Disks.Count}.")
+                : (isRu ? "Диски не обнаружены." : "No disks detected.");
+            
             if (snapshot.Warnings.Count > 0) StatusText += " " + snapshot.Warnings[0];
+            
+            DisksUpdated?.Invoke(this, snapshot.Disks);
         }
         catch (Exception ex)
         {
-            StatusText = (_language.StartsWith("ru") ? "Ошибка чтения: " : "Read error: ") + ex.Message;
+            StatusText = (isRu ? "Ошибка чтения: " : "Read error: ") + ex.Message;
         }
         finally
         {
             IsLoading = false;
+        }
+    }
+
+    private void RebuildTrayOptions()
+    {
+        TrayOptions.Clear();
+        TrayOptions.Add(new TrayOptionItem
+        {
+            Serial = "auto_min",
+            DisplayText = Strings.TrayAutoMin
+        });
+
+        foreach (var d in Disks)
+        {
+            TrayOptions.Add(new TrayOptionItem
+            {
+                Serial = d.SerialNumber,
+                DisplayText = d.TrayOptionText
+            });
+        }
+
+        if (!TrayOptions.Any(x => x.Serial == SelectedTrayDiskSerial))
+        {
+            _selectedTrayDiskSerial = "auto_min";
+            OnChanged(nameof(SelectedTrayDiskSerial));
         }
     }
 
