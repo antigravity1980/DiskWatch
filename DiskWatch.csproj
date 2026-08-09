@@ -14,4 +14,7 @@
     <Resource Include="Assets\app_icon.ico" />
     <Resource Include="Assets\app_icon.png" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Management" Version="8.0.0" />
+  </ItemGroup>
 </Project>

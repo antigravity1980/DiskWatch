@@ -71,11 +71,10 @@ public sealed class TrayService : IDisposable
             else targetDisk = disks.OrderBy(d => d.HealthPercent).First();
         }
 
-        // Render dynamic percentage icon
-        RenderPercentageIcon(targetDisk.HealthPercent, targetDisk.HealthColor);
+        // Render ultra-readable high contrast percentage icon
+        RenderHighContrastTrayIcon(targetDisk.HealthPercent);
 
-        // Build Hover ToolTip string (max 128 chars allowed by NotifyIcon.Text)
-        bool ru = viewModel.Language.StartsWith("ru", StringComparison.OrdinalIgnoreCase);
+        // Hover ToolTip
         string tooltip = $"DiskWatch ({targetDisk.HealthPercent}%)\n";
         foreach (var d in disks.Take(3))
         {
@@ -85,37 +84,50 @@ public sealed class TrayService : IDisposable
         _icon.Text = tooltip.TrimEnd();
     }
 
-    private void RenderPercentageIcon(int healthPercent, string hexColor)
+    private void RenderHighContrastTrayIcon(int healthPercent)
     {
         const int size = 32;
         using var bitmap = new Bitmap(size, size);
         using var g = Graphics.FromImage(bitmap);
 
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-        Color circleColor = ColorTranslator.FromHtml(hexColor);
+        Color bgColor;
+        Color textColor;
 
-        // Dark background circle
-        using (var bgBrush = new SolidBrush(Color.FromArgb(230, 20, 26, 36)))
+        if (healthPercent >= 90)
+        {
+            bgColor = Color.FromArgb(255, 0, 230, 118);  // Bright Green
+            textColor = Color.Black;                     // High contrast solid black
+        }
+        else if (healthPercent >= 70)
+        {
+            bgColor = Color.FromArgb(255, 255, 214, 0);  // Bright Yellow
+            textColor = Color.Black;
+        }
+        else
+        {
+            bgColor = Color.FromArgb(255, 255, 23, 68);  // Bright Red
+            textColor = Color.White;
+        }
+
+        // Solid filled circle
+        using (var bgBrush = new SolidBrush(bgColor))
         {
             g.FillEllipse(bgBrush, 0, 0, size, size);
         }
 
-        // Glowing colored ring outline
-        using (var ringPen = new Pen(circleColor, 3))
-        {
-            g.DrawEllipse(ringPen, 1, 1, size - 3, size - 3);
-        }
-
-        // Percentage text
+        // Draw crisp bold text
         string text = healthPercent.ToString();
-        using var font = new Font("Segoe UI", healthPercent == 100 ? 11f : 12f, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var textBrush = new SolidBrush(Color.White);
+        float fontSize = healthPercent >= 100 ? 13f : 15f;
+
+        using var font = new Font("Arial Black", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var textBrush = new SolidBrush(textColor);
 
         var textSize = g.MeasureString(text, font);
         float x = (size - textSize.Width) / 2f;
-        float y = (size - textSize.Height) / 2f;
+        float y = (size - textSize.Height) / 2f - 0.5f;
 
         g.DrawString(text, font, textBrush, x, y);
 

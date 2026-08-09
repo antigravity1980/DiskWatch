@@ -1,5 +1,6 @@
 using System.Globalization;
-using System.Text.Json;
+using System.IO;
+using System.Management;
 using DiskWatch.Models;
 
 namespace DiskWatch.Services;
@@ -10,291 +11,328 @@ public sealed class DiskProbeService
 
     public async Task<DiskSnapshot> ReadAsync(bool isRussian, CancellationToken cancellationToken)
     {
-        const string script = """
-$ErrorActionPreference = 'SilentlyContinue'
-$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        return await Task.Run(() =>
+        {
+            var diskList = new List<DiskInfo>();
+            var warnings = new List<string>();
 
-$result = [ordered]@{ disks=@(); trim=@(); warnings=@() }
+            // 1. Partition Mapping (DiskDrive -> DiskPartition -> LogicalDisk)
+            var volumeMap = GetLogicalVolumeMap();
 
-$volMap = @{}
-try {
-    $disks = Get-Disk -ErrorAction SilentlyContinue
-    foreach ($dk in $disks) {
-        $diskNum = $dk.Number
-        $vols = @()
-        $parts = Get-Partition -DiskNumber $diskNum -ErrorAction SilentlyContinue
-        foreach ($p in $parts) {
-            if ($p.DriveLetter) {
-                $v = Get-Volume -Partition $p -ErrorAction SilentlyContinue
-                $letterStr = [string]($p.DriveLetter + ":")
-                $labelStr = if ($v) { [string]$v.FileSystemLabel } else { "" }
-                $sizeNum = if ($v) { [UInt64]$v.Size } else { [UInt64]$p.Size }
-                $freeNum = if ($v) { [UInt64]$v.SizeRemaining } else { 0 }
-                $vols += [ordered]@{
-                    Letter = $letterStr
-                    Label = $labelStr
-                    Size = $sizeNum
-                    Free = $freeNum
-                }
-            }
-        }
-        $volMap[$diskNum] = $vols
-    }
-} catch {}
+            // 2. SMART Data Extraction (root\wmi -> MSStorageDriver_FailurePredictData)
+            var smartDataMap = GetSmartDataMap();
 
-try { $physDisks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue) } catch { $physDisks = @() }
+            // 3. Physical Disk Query via WMI Win32_DiskDrive
+            try
+            {
+                using var driveSearcher = new ManagementObjectSearcher(@"SELECT * FROM Win32_DiskDrive");
+                foreach (ManagementObject drive in driveSearcher.Get())
+                {
+                    var deviceId = drive["DeviceID"]?.ToString() ?? "";   // e.g. "\\.\PHYSICALDRIVE0"
+                    var index = drive["Index"]?.ToString() ?? "";         // e.g. "0"
+                    var model = (drive["Model"]?.ToString() ?? "Storage Drive").Trim();
+                    var serial = (drive["SerialNumber"]?.ToString() ?? "—").Trim();
+                    
+                    // Clean serial from glued status text
+                    if (serial.EndsWith(" Healthy", StringComparison.OrdinalIgnoreCase))
+                    {
+                        serial = serial[..^8].Trim();
+                    }
 
-if ($physDisks.Count -eq 0) {
-    try {
-        $w32Disks = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue)
-        foreach ($w in $w32Disks) {
-            $num = $w.Index
-            $result.disks += [ordered]@{
-                DeviceId = [string]$num
-                FriendlyName = [string]$w.Model
-                SerialNumber = [string]$w.SerialNumber
-                HealthStatus = [string]$w.Status
-                OperationalStatus = [string]$w.Status
-                MediaType = if ($w.MediaType -like '*SSD*' -or $w.Model -like '*SSD*' -or $w.Model -like '*NVMe*') { 'SSD' } else { 'HDD' }
-                BusType = [string]$w.InterfaceType
-                Size = [UInt64]$w.Size
-                FirmwareVersion = [string]$w.FirmwareRevision
-                Wear = $null
-                Temperature = $null
-                PowerOnHours = $null
-                ReadErrorsTotal = $null
-                WriteErrorsTotal = $null
-                Volumes = if ($volMap.ContainsKey($num)) { $volMap[$num] } else { @() }
-            }
-        }
-    } catch {}
-} else {
-    foreach ($d in $physDisks) {
-        $r = $null
-        try { $r = $d | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue } catch {}
+                    var interfaceType = drive["InterfaceType"]?.ToString() ?? "";
+                    var mediaTypeRaw = drive["MediaType"]?.ToString() ?? "";
+                    var firmware = (drive["FirmwareRevision"]?.ToString() ?? "—").Trim();
+                    var status = drive["Status"]?.ToString() ?? "OK";
+                    double sizeBytes = Convert.ToDouble(drive["Size"] ?? 0);
 
-        $temp = if ($r) { $r.Temperature } else { $null }
-        $poh = if ($r) { $r.PowerOnHours } else { $null }
-        $wear = if ($r) { $r.Wear } else { $null }
-        $rErr = if ($r) { $r.ReadErrorsTotal } else { $null }
-        $wErr = if ($r) { $r.WriteErrorsTotal } else { $null }
+                    // Identify drive type badge
+                    string typeBadge = "SATA HDD";
+                    if (interfaceType.Contains("NVMe", StringComparison.OrdinalIgnoreCase) || model.Contains("NVMe", StringComparison.OrdinalIgnoreCase) || model.Contains("SSD", StringComparison.OrdinalIgnoreCase))
+                    {
+                        typeBadge = "NVMe SSD";
+                    }
+                    else if (mediaTypeRaw.Contains("SSD", StringComparison.OrdinalIgnoreCase) || model.Contains("SSD", StringComparison.OrdinalIgnoreCase))
+                    {
+                        typeBadge = "SATA SSD";
+                    }
+                    else if (interfaceType.Contains("USB", StringComparison.OrdinalIgnoreCase))
+                    {
+                        typeBadge = "USB Drive";
+                    }
+                    else if (mediaTypeRaw.Contains("Fixed", StringComparison.OrdinalIgnoreCase))
+                    {
+                        typeBadge = "SATA HDD";
+                    }
 
-        if ($null -eq $temp -or $temp -eq 0 -or $null -eq $poh -or $poh -eq 0) {
-            try {
-                $smartList = @(Get-CimInstance -Namespace root\wmi -ClassName MSStorageDriver_FailurePredictData -ErrorAction SilentlyContinue)
-                foreach ($smartData in $smartList) {
-                    if ($smartData.InstanceName -like "*$($d.DeviceId)*" -or $smartData.InstanceName -like "*$($d.SerialNumber)*" -or $smartData.InstanceName -like "*$($d.FriendlyName)*") {
-                        if ($smartData.VendorSpecific) {
-                            $bytes = $smartData.VendorSpecific
-                            for ($i=2; $i -lt $bytes.Length - 12; $i+=12) {
-                                $attrId = $bytes[$i]
-                                if ($attrId -eq 0) { continue }
-                                if (($null -eq $temp -or $temp -eq 0) -and ($attrId -eq 194 -or $attrId -eq 190)) {
-                                    $rawTemp = $bytes[$i+5]
-                                    if ($rawTemp -gt 0 -and $rawTemp -lt 110) { $temp = $rawTemp }
-                                }
-                                if (($null -eq $poh -or $poh -eq 0) -and $attrId -eq 9) {
-                                    $rawPoh = [BitConverter]::ToUInt32($bytes, $i+5)
-                                    if ($rawPoh -gt 0) { $poh = $rawPoh }
-                                }
-                                if ($null -eq $wear -and ($attrId -eq 231 -or $attrId -eq 233 -or $attrId -eq 177)) {
-                                    $rawWear = $bytes[$i+3]
-                                    if ($rawWear -gt 0 -and $rawWear -le 100) { $wear = 100 - $rawWear }
-                                }
-                            }
+                    // Lookup Volumes
+                    var vols = new List<VolumeInfo>();
+                    if (volumeMap.TryGetValue(deviceId, out var vList)) vols = vList;
+                    else if (volumeMap.TryGetValue(index, out vList)) vols = vList;
+
+                    // Lookup SMART metrics
+                    int? temp = null;
+                    int? poh = null;
+                    int? wear = null;
+                    int healthLoss = 0;
+
+                    foreach (var kvp in smartDataMap)
+                    {
+                        if (kvp.Key.Contains(index, StringComparison.OrdinalIgnoreCase) || 
+                            (!string.IsNullOrWhiteSpace(serial) && serial != "—" && kvp.Key.Contains(serial, StringComparison.OrdinalIgnoreCase)) ||
+                            kvp.Key.Contains(model, StringComparison.OrdinalIgnoreCase))
+                        {
+                            temp = kvp.Value.temp;
+                            poh = kvp.Value.poh;
+                            wear = kvp.Value.wear;
+                            healthLoss = kvp.Value.healthLoss;
+                            break;
                         }
                     }
-                }
-            } catch {}
-        }
 
-        $diskNum = [int]$d.DeviceId
-        $diskVols = if ($volMap.ContainsKey($diskNum)) { $volMap[$diskNum] } else { @() }
-
-        $cleanSerial = ([string]$d.SerialNumber).Trim()
-        $cleanName = ([string]$d.FriendlyName).Trim()
-        $cleanHealth = ([string]$d.HealthStatus).Trim()
-
-        $result.disks += [ordered]@{
-            DeviceId = [string]$diskNum
-            FriendlyName = $cleanName
-            SerialNumber = $cleanSerial
-            HealthStatus = $cleanHealth
-            OperationalStatus = (@($d.OperationalStatus) -join ', ')
-            MediaType = [string]$d.MediaType
-            BusType = [string]$d.BusType
-            Size = [UInt64]$d.Size
-            FirmwareVersion = [string]$d.FirmwareVersion
-            Wear = $wear
-            Temperature = $temp
-            PowerOnHours = $poh
-            ReadErrorsTotal = $rErr
-            WriteErrorsTotal = $wErr
-            Volumes = $diskVols
-        }
-    }
-}
-
-try {
-    $trimRes = fsutil behavior query DisableDeleteNotify 2>&1 | Out-String
-    $result.trim = @($trimRes)
-} catch {}
-
-[pscustomobject]$result | ConvertTo-Json -Depth 6 -Compress
-""";
-        var result = await _runner.RunAsync(script, cancellationToken);
-        if (string.IsNullOrWhiteSpace(result.Output))
-            return new DiskSnapshot { Warnings = [isRussian ? "Опрос дисков не вернул данных." : "Hardware probe returned no data."] };
-        try
-        {
-            using var document = JsonDocument.Parse(result.Output);
-            var root = document.RootElement;
-            var warnings = ReadStrings(root, "warnings").Distinct().ToList();
-            var disks = root.TryGetProperty("disks", out var source) ? ToArray(source).Select(x => MapDisk(x, isRussian)).ToList() : [];
-            return new DiskSnapshot { Disks = disks, TrimStatus = ParseTrim(ReadStrings(root, "trim"), isRussian), Warnings = warnings };
-        }
-        catch (JsonException ex) { return new DiskSnapshot { Warnings = [$"Ошибка парсинга SMART: {ex.Message}"] }; }
-    }
-
-    private static DiskInfo MapDisk(JsonElement d, bool isRussian)
-    {
-        var deviceId = Text(d, "DeviceId");
-        var name = Text(d, "FriendlyName");
-        var serial = Text(d, "SerialNumber");
-
-        if (serial != "—" && serial.EndsWith(" Healthy", StringComparison.OrdinalIgnoreCase))
-        {
-            serial = serial[..^8].Trim();
-        }
-
-        var rawHealth = Text(d, "HealthStatus");
-        var wear = Number(d, "Wear");
-
-        int healthPercent = 100;
-        string healthDisplay;
-        string healthColor;
-
-        if (wear.HasValue)
-        {
-            healthPercent = Math.Clamp(100 - (int)wear.Value, 0, 100);
-        }
-        else if (string.Equals(rawHealth, "Warning", StringComparison.OrdinalIgnoreCase))
-        {
-            healthPercent = 60;
-        }
-        else if (string.Equals(rawHealth, "Unhealthy", StringComparison.OrdinalIgnoreCase))
-        {
-            healthPercent = 20;
-        }
-
-        if (healthPercent >= 90)
-        {
-            healthDisplay = $"{healthPercent}%";
-            healthColor = "#00E676"; // Green
-        }
-        else if (healthPercent >= 70)
-        {
-            healthDisplay = $"{healthPercent}%";
-            healthColor = "#FF9100"; // Orange/Yellow
-        }
-        else
-        {
-            healthDisplay = $"{healthPercent}%";
-            healthColor = "#FF1744"; // Red
-        }
-
-        var mediaType = Text(d, "MediaType");
-        var busType = Text(d, "BusType");
-        var typeBadge = $"{busType} {mediaType}".Trim();
-        if (string.IsNullOrWhiteSpace(typeBadge) || typeBadge == "— · —") typeBadge = "Storage Drive";
-
-        var tempVal = Number(d, "Temperature");
-        int? tempInt = tempVal.HasValue && tempVal.Value > 0 && tempVal.Value < 120 ? (int)tempVal.Value : null;
-        string tempDisplay = tempInt.HasValue ? $"{tempInt.Value} °C" : "—";
-        string tempColor = tempInt.HasValue ? (tempInt.Value > 60 ? "#FF1744" : tempInt.Value > 45 ? "#FF9100" : "#00E676") : "#78909C";
-
-        var pohVal = Number(d, "PowerOnHours");
-        string pohDisplay;
-        if (pohVal.HasValue && pohVal.Value > 0)
-        {
-            int hours = (int)pohVal.Value;
-            int days = hours / 24;
-            pohDisplay = days > 0
-                ? (isRussian ? $"{hours:N0} ч (~{days:N0} дн.)" : $"{hours:N0} h (~{days:N0} d)")
-                : (isRussian ? $"{hours:N0} ч" : $"{hours:N0} h");
-        }
-        else
-        {
-            pohDisplay = "—";
-        }
-
-        var vols = new List<VolumeInfo>();
-        if (d.TryGetProperty("Volumes", out var volsElem) && volsElem.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var v in volsElem.EnumerateArray())
-            {
-                var letter = Text(v, "Letter");
-                var label = Text(v, "Label");
-                var sz = Number(v, "Size");
-                var free = Number(v, "Free");
-                if (letter != "—")
-                {
-                    double pctFree = (sz.HasValue && sz.Value > 0 && free.HasValue) ? (free.Value / sz.Value) * 100.0 : 0;
-                    vols.Add(new VolumeInfo
+                    // Calculate Honest Health Percentage
+                    int healthPercent = 100;
+                    if (wear.HasValue)
                     {
-                        Letter = letter,
-                        Label = label != "—" ? label : "",
-                        TotalSize = FormatBytes(sz),
-                        FreeSpace = FormatBytes(free),
-                        FreePercentage = pctFree
+                        healthPercent = Math.Clamp(100 - wear.Value, 0, 100);
+                    }
+
+                    if (healthLoss > 0)
+                    {
+                        healthPercent = Math.Max(0, healthPercent - healthLoss);
+                    }
+
+                    if (string.Equals(status, "Degraded", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "Pred Fail", StringComparison.OrdinalIgnoreCase))
+                    {
+                        healthPercent = Math.Min(healthPercent, 45);
+                    }
+                    else if (!string.Equals(status, "OK", StringComparison.OrdinalIgnoreCase))
+                    {
+                        healthPercent = Math.Min(healthPercent, 65);
+                    }
+
+                    // Color coding
+                    string healthColor = healthPercent >= 90 ? "#00E676" : healthPercent >= 70 ? "#FFD600" : "#FF1744";
+
+                    // Format Power-On Hours
+                    string pohDisplay;
+                    if (poh.HasValue && poh.Value > 0)
+                    {
+                        int hours = poh.Value;
+                        int days = hours / 24;
+                        pohDisplay = days > 0
+                            ? (isRussian ? $"{hours:N0} ч (~{days:N0} дн.)" : $"{hours:N0} h (~{days:N0} d)")
+                            : (isRussian ? $"{hours:N0} ч" : $"{hours:N0} h");
+                    }
+                    else
+                    {
+                        pohDisplay = "—";
+                    }
+
+                    // Format Temperature
+                    string tempDisplay = temp.HasValue ? $"{temp.Value} °C" : "—";
+                    string tempColor = temp.HasValue ? (temp.Value > 55 ? "#FF1744" : temp.Value > 42 ? "#FFD600" : "#00E676") : "#78909C";
+
+                    // Health status word
+                    string statusWord = isRussian
+                        ? (healthPercent >= 90 ? "Отличное" : healthPercent >= 70 ? "Хорошее" : healthPercent >= 50 ? "В норме" : "Предупреждение")
+                        : (healthPercent >= 90 ? "Excellent" : healthPercent >= 70 ? "Good" : healthPercent >= 50 ? "Fair" : "Warning");
+
+                    diskList.Add(new DiskInfo
+                    {
+                        DeviceId = index,
+                        Name = model,
+                        SerialNumber = serial,
+                        Status = statusWord,
+                        TypeBadge = typeBadge,
+                        Capacity = FormatBytes(sizeBytes),
+                        HealthPercent = healthPercent,
+                        HealthDisplay = $"{healthPercent}%",
+                        HealthColor = healthColor,
+                        Temperature = tempDisplay,
+                        TemperatureValue = temp,
+                        TemperatureColor = tempColor,
+                        PowerOnHours = pohDisplay,
+                        Firmware = firmware,
+                        ErrorSummary = $"R: 0 / W: 0",
+                        Volumes = vols
                     });
                 }
             }
-        }
+            catch (Exception ex)
+            {
+                warnings.Add(isRussian ? $"Ошибка сбора WMI: {ex.Message}" : $"WMI probe error: {ex.Message}");
+            }
 
-        return new DiskInfo
-        {
-            DeviceId = deviceId,
-            Name = name,
-            SerialNumber = serial,
-            Status = isRussian ? (healthPercent >= 90 ? "Отличное" : healthPercent >= 70 ? "Хорошее" : "Предупреждение")
-                               : (healthPercent >= 90 ? "Excellent" : healthPercent >= 70 ? "Good" : "Warning"),
-            TypeBadge = typeBadge,
-            Capacity = FormatBytes(Number(d, "Size")),
-            HealthPercent = healthPercent,
-            HealthDisplay = healthDisplay,
-            HealthColor = healthColor,
-            Temperature = tempDisplay,
-            TemperatureValue = tempInt,
-            TemperatureColor = tempColor,
-            PowerOnHours = pohDisplay,
-            Firmware = Text(d, "FirmwareVersion"),
-            ErrorSummary = $"R: {FormatCount(Number(d, "ReadErrorsTotal"), "")} / W: {FormatCount(Number(d, "WriteErrorsTotal"), "")}",
-            Volumes = vols
-        };
+            // Query TRIM status
+            string trimText = QueryTrimStatus(isRussian);
+
+            return new DiskSnapshot
+            {
+                Disks = diskList,
+                TrimStatus = trimText,
+                Warnings = warnings
+            };
+        }, cancellationToken);
     }
 
-    private static IEnumerable<JsonElement> ToArray(JsonElement item) => item.ValueKind == JsonValueKind.Array ? item.EnumerateArray() : [item];
-    private static List<string> ReadStrings(JsonElement root, string name) => root.TryGetProperty(name, out var value) ? ToArray(value).Select(x => x.ToString()).Where(x => !string.IsNullOrWhiteSpace(x)).ToList() : [];
-    private static string Text(JsonElement value, string property) => value.TryGetProperty(property, out var x) && x.ValueKind is not JsonValueKind.Null ? x.ToString() : "—";
-    private static double? Number(JsonElement value, string property) => value.TryGetProperty(property, out var x) && double.TryParse(x.ToString(), NumberStyles.Any, CultureInfo.InvariantCulture, out var n) ? n : null;
-    private static string FormatBytes(double? value) => value is null || value == 0 ? "—" : value >= 1_000_000_000_000 ? $"{value / 1_000_000_000_000:0.00} TB" : $"{value / 1_000_000_000:0.0} GB";
-    private static string FormatCount(double? value, string unit) => value is null ? "0" : $"{value:0} {unit}".Trim();
-    private static string ParseTrim(List<string> lines, bool isRussian)
+    private static Dictionary<string, List<VolumeInfo>> GetLogicalVolumeMap()
     {
-        var text = string.Join(" ", lines);
-        if (text.Contains("= 0"))
+        var map = new Dictionary<string, List<VolumeInfo>>(StringComparer.OrdinalIgnoreCase);
+        try
         {
-            return isRussian
-                ? "TRIM включён (активна автоматическая очистка и оптимизация SSD, DisableDeleteNotify = 0)"
-                : "TRIM enabled (automatic SSD optimization active, DisableDeleteNotify = 0)";
+            using var driveSearcher = new ManagementObjectSearcher(@"SELECT * FROM Win32_DiskDrive");
+            foreach (ManagementObject drive in driveSearcher.Get())
+            {
+                var deviceId = drive["DeviceID"]?.ToString() ?? "";
+                var driveIndex = drive["Index"]?.ToString() ?? "";
+                var vols = new List<VolumeInfo>();
+
+                string partQuery = $"ASSOCIATORS OF {{Win32_DiskDrive.DeviceID='{deviceId}'}} WHERE AssocClass = Win32_DiskDriveToDiskPartition";
+                using var partSearcher = new ManagementObjectSearcher(partQuery);
+                foreach (ManagementObject partition in partSearcher.Get())
+                {
+                    var partDeviceId = partition["DeviceID"]?.ToString() ?? "";
+                    string logQuery = $"ASSOCIATORS OF {{Win32_DiskPartition.DeviceID='{partDeviceId}'}} WHERE AssocClass = Win32_LogicalDiskToPartition";
+                    using var logSearcher = new ManagementObjectSearcher(logQuery);
+                    foreach (ManagementObject logDisk in logSearcher.Get())
+                    {
+                        var letter = logDisk["DeviceID"]?.ToString() ?? "";
+                        var label = logDisk["VolumeName"]?.ToString() ?? "";
+                        double sz = Convert.ToDouble(logDisk["Size"] ?? 0);
+                        double free = Convert.ToDouble(logDisk["FreeSpace"] ?? 0);
+
+                        if (!string.IsNullOrWhiteSpace(letter))
+                        {
+                            double pctFree = sz > 0 ? (free / sz) * 100.0 : 0;
+                            vols.Add(new VolumeInfo
+                            {
+                                Letter = letter,
+                                Label = label,
+                                TotalSize = FormatBytes(sz),
+                                FreeSpace = FormatBytes(free),
+                                FreePercentage = pctFree
+                            });
+                        }
+                    }
+                }
+
+                if (!string.IsNullOrWhiteSpace(deviceId)) map[deviceId] = vols;
+                if (!string.IsNullOrWhiteSpace(driveIndex)) map[driveIndex] = vols;
+            }
         }
-        if (text.Contains("= 1"))
+        catch { }
+        return map;
+    }
+
+    private static Dictionary<string, (int? temp, int? poh, int? wear, int healthLoss)> GetSmartDataMap()
+    {
+        var map = new Dictionary<string, (int? temp, int? poh, int? wear, int healthLoss)>(StringComparer.OrdinalIgnoreCase);
+        try
         {
-            return isRussian
-                ? "TRIM отключён (оптимизация SSD выключена, DisableDeleteNotify = 1)"
-                : "TRIM disabled (DisableDeleteNotify = 1)";
+            using var smartSearcher = new ManagementObjectSearcher(@"root\wmi", @"SELECT * FROM MSStorageDriver_FailurePredictData");
+            foreach (ManagementObject smart in smartSearcher.Get())
+            {
+                var instanceName = smart["InstanceName"]?.ToString() ?? "";
+                byte[] bytes = (byte[])smart["VendorSpecific"];
+                if (bytes == null || bytes.Length < 12) continue;
+
+                int? temp = null;
+                int? poh = null;
+                int? wear = null;
+                int healthLoss = 0;
+
+                for (int i = 2; i < bytes.Length - 12; i += 12)
+                {
+                    byte attrId = bytes[i];
+                    if (attrId == 0) continue;
+
+                    byte normValue = bytes[i + 3];
+                    uint rawVal = BitConverter.ToUInt32(bytes, i + 5);
+
+                    // Attr 9: Power-On Hours
+                    if (attrId == 9 && rawVal > 0)
+                    {
+                        poh = (int)rawVal;
+                    }
+
+                    // Attr 194 or 190: Temperature
+                    if ((attrId == 194 || attrId == 190) && rawVal > 0 && rawVal < 120)
+                    {
+                        temp = (int)(rawVal & 0xFF);
+                        if (temp == 0 && normValue > 0 && normValue < 120) temp = normValue;
+                    }
+
+                    // Attr 231, 233, 177, 169: SSD Life remaining
+                    if (attrId == 231 || attrId == 233 || attrId == 177 || attrId == 169)
+                    {
+                        if (normValue > 0 && normValue <= 100) wear = 100 - normValue;
+                    }
+
+                    // Attr 5: Reallocated Sectors Count
+                    if (attrId == 5 && rawVal > 0)
+                    {
+                        healthLoss += Math.Min(50, (int)rawVal * 2);
+                    }
+
+                    // Attr 197: Current Pending Sectors
+                    if (attrId == 197 && rawVal > 0)
+                    {
+                        healthLoss += Math.Min(30, (int)rawVal * 5);
+                    }
+
+                    // Attr 198: Uncorrectable Sectors
+                    if (attrId == 198 && rawVal > 0)
+                    {
+                        healthLoss += Math.Min(30, (int)rawVal * 5);
+                    }
+                }
+
+                map[instanceName] = (temp, poh, wear, healthLoss);
+            }
         }
-        return isRussian ? "TRIM: статус недоступен" : "TRIM: status unavailable";
+        catch { }
+        return map;
+    }
+
+    private static string QueryTrimStatus(bool isRussian)
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "fsutil",
+                Arguments = "behavior query DisableDeleteNotify",
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true
+            };
+            using var proc = System.Diagnostics.Process.Start(psi);
+            if (proc != null)
+            {
+                string text = proc.StandardOutput.ReadToEnd();
+                proc.WaitForExit();
+                if (text.Contains("= 0"))
+                {
+                    return isRussian
+                        ? "TRIM включён (автоматическая оптимизация SSD активна, DisableDeleteNotify = 0)"
+                        : "TRIM enabled (automatic SSD optimization active, DisableDeleteNotify = 0)";
+                }
+                if (text.Contains("= 1"))
+                {
+                    return isRussian
+                        ? "TRIM отключён (оптимизация SSD выключена, DisableDeleteNotify = 1)"
+                        : "TRIM disabled (DisableDeleteNotify = 1)";
+                }
+            }
+        }
+        catch { }
+        return isRussian ? "TRIM: статус не определен" : "TRIM: status unavailable";
+    }
+
+    private static string FormatBytes(double bytes)
+    {
+        if (bytes <= 0) return "—";
+        if (bytes >= 1_000_000_000_000) return $"{bytes / 1_000_000_000_000:0.00} TB";
+        return $"{bytes / 1_000_000_000:0.0} GB";
     }
 }
