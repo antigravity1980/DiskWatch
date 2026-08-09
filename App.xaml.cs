@@ -4,7 +4,7 @@ using DiskWatch.ViewModels;
 
 namespace DiskWatch;
 
-public partial class App : Application
+public partial class App : System.Windows.Application
 {
     private TrayService? _tray;
     private MainWindow? _window;
