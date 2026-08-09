@@ -21,7 +21,7 @@
 
                 <!-- App Icon & Title -->
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Border CornerRadius="8" Width="42" Height="42" Margin="0,0,14,0" OverflowMode="LineWidth">
+                    <Border CornerRadius="8" Width="42" Height="42" Margin="0,0,14,0">
                         <Image Source="Assets/app_icon.png" Width="42" Height="42"/>
                     </Border>
                     <StackPanel VerticalAlignment="Center">

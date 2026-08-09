@@ -20,7 +20,7 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="ScrollBar">
                         <Grid x:Name="Bg" SnapsToDevicePixels="true">
-                            <Track x:Name="PART_Track" IsDirectionReversed="true" IsBallpointPenUpdating="true">
+                            <Track x:Name="PART_Track" IsDirectionReversed="true">
                                 <Track.Thumb>
                                     <Thumb Style="{DynamicResource ScrollBarThumbStyle}"/>
                                 </Track.Thumb>
