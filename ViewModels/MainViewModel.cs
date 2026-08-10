@@ -12,6 +12,12 @@ public sealed class TrayOptionItem
     public string DisplayText { get; init; } = "";
 }
 
+public sealed class TrayMetricOption
+{
+    public string MetricType { get; init; } = "health";
+    public string DisplayText { get; init; } = "";
+}
+
 public sealed class MainViewModel : INotifyPropertyChanged
 {
     private readonly SettingsService _settingsService;
@@ -23,6 +29,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string _language;
     private bool _isLoading;
     private string _selectedTrayDiskSerial = "auto_min";
+    private string _trayMetricType = "health";
 
     public event PropertyChangedEventHandler? PropertyChanged;
     public event EventHandler<bool>? TrayVisibilityChanged;
@@ -31,6 +38,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public ObservableCollection<DiskInfo> Disks { get; } = [];
     public ObservableCollection<TrayOptionItem> TrayOptions { get; } = [];
+    public ObservableCollection<TrayMetricOption> TrayMetricOptions { get; } = [];
     public Strings Strings { get; } = new();
     public RelayCommand RefreshCommand { get; }
 
@@ -42,9 +50,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _language = _settings.Language;
         _showInTray = _settings.ShowInTray;
         _selectedTrayDiskSerial = _settings.SelectedTrayDiskSerial ?? "auto_min";
+        _trayMetricType = _settings.TrayMetricType ?? "health";
+
         Strings.SetLanguage(_language);
         RefreshCommand = new RelayCommand(RefreshAsync, () => !IsLoading);
         StatusText = _language.StartsWith("ru") ? "Готово к проверке." : "Ready to check.";
+        RebuildMetricOptions();
     }
 
     public bool IsLoading
@@ -69,6 +80,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _settings.Language = value;
             Strings.SetLanguage(value);
             RebuildTrayOptions();
+            RebuildMetricOptions();
             Save();
             OnChanged();
             LanguageChanged?.Invoke(this, value);
@@ -104,6 +116,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    public string TrayMetricType
+    {
+        get => _trayMetricType;
+        set
+        {
+            if (_trayMetricType == value) return;
+            _trayMetricType = value;
+            _settings.TrayMetricType = value;
+            Save();
+            OnChanged();
+            DisksUpdated?.Invoke(this, Disks.ToList());
+        }
+    }
+
     public string StatusText { get => _statusText; private set { _statusText = value; OnChanged(); } }
     public string TrimText { get => _trimText; private set { _trimText = value; OnChanged(); } }
 
@@ -118,16 +144,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
             var snapshot = await _probe.ReadAsync(isRu, CancellationToken.None);
             Disks.Clear();
             foreach (var disk in snapshot.Disks) Disks.Add(disk);
-            
+
             RebuildTrayOptions();
             TrimText = snapshot.TrimStatus;
-            
+
             StatusText = snapshot.Disks.Count > 0
                 ? (isRu ? $"Найдено дисков: {snapshot.Disks.Count}." : $"Disks found: {snapshot.Disks.Count}.")
                 : (isRu ? "Диски не обнаружены." : "No disks detected.");
-            
+
             if (snapshot.Warnings.Count > 0) StatusText += " " + snapshot.Warnings[0];
-            
+
             DisksUpdated?.Invoke(this, snapshot.Disks);
         }
         catch (Exception ex)
@@ -163,6 +189,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _selectedTrayDiskSerial = "auto_min";
             OnChanged(nameof(SelectedTrayDiskSerial));
         }
+    }
+
+    private void RebuildMetricOptions()
+    {
+        TrayMetricOptions.Clear();
+        TrayMetricOptions.Add(new TrayMetricOption { MetricType = "health", DisplayText = Strings.TrayMetricHealth });
+        TrayMetricOptions.Add(new TrayMetricOption { MetricType = "temperature", DisplayText = Strings.TrayMetricTemp });
     }
 
     private void Save() => _settingsService.Save(_settings);

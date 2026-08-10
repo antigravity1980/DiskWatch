@@ -8,6 +8,7 @@ public sealed class AppSettings
     public string Language { get; set; } = "ru-RU";
     public bool ShowInTray { get; set; } = true;
     public string SelectedTrayDiskSerial { get; set; } = "auto_min";
+    public string TrayMetricType { get; set; } = "health"; // "health" or "temperature"
 }
 
 public sealed class SettingsService

@@ -1,13 +1,36 @@
 using System.Globalization;
 using System.IO;
 using System.Management;
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 using DiskWatch.Models;
 
 namespace DiskWatch.Services;
 
 public sealed class DiskProbeService
 {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    private static extern SafeFileHandle CreateFile(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DeviceIoControl(
+        SafeFileHandle hDevice,
+        uint dwIoControlCode,
+        IntPtr lpInBuffer,
+        uint nInBufferSize,
+        IntPtr lpOutBuffer,
+        uint nOutBufferSize,
+        out uint lpBytesReturned,
+        IntPtr lpOverlapped);
+
     public async Task<DiskSnapshot> ReadAsync(bool isRussian, CancellationToken cancellationToken)
     {
         return await Task.Run(() =>
@@ -48,8 +71,12 @@ public sealed class DiskProbeService
                     double sizeBytes = Convert.ToDouble(drive["Size"] ?? 0);
 
                     // Type Badge
+                    bool isNvme = interfaceType.Contains("NVMe", StringComparison.OrdinalIgnoreCase) ||
+                                  model.Contains("NVMe", StringComparison.OrdinalIgnoreCase) ||
+                                  pnpId.Contains("NVME", StringComparison.OrdinalIgnoreCase);
+
                     string typeBadge = "SATA HDD";
-                    if (interfaceType.Contains("NVMe", StringComparison.OrdinalIgnoreCase) || model.Contains("NVMe", StringComparison.OrdinalIgnoreCase) || pnpId.Contains("NVME", StringComparison.OrdinalIgnoreCase))
+                    if (isNvme)
                     {
                         typeBadge = "NVMe SSD";
                     }
@@ -95,7 +122,6 @@ public sealed class DiskProbeService
 
                     foreach (var kvp in smartDataMap)
                     {
-                        // Match InstanceName to PNPDeviceID
                         if (!string.IsNullOrWhiteSpace(pnpId) &&
                             (kvp.Key.StartsWith(pnpId, StringComparison.OrdinalIgnoreCase) ||
                              pnpId.StartsWith(kvp.Key.TrimEnd('_', '0', '1', '2', '3'), StringComparison.OrdinalIgnoreCase)))
@@ -108,13 +134,32 @@ public sealed class DiskProbeService
                         }
                     }
 
+                    // Native NVMe Win32 IOCTL Fallback for NVMe SSDs
+                    int? nvmeTemp = null;
+                    long? nvmePoh = null;
+                    int? nvmeWear = null;
+                    ulong? nvmeErrors = null;
+
+                    if (isNvme)
+                    {
+                        var nvmeRes = ReadNvmeSmartIoctl(index);
+                        nvmeTemp = nvmeRes.temp;
+                        nvmePoh = nvmeRes.poh;
+                        nvmeWear = nvmeRes.wear;
+                        nvmeErrors = nvmeRes.errors;
+                    }
+
                     // Resolve final Temperature & POH
-                    int? temp = (relTemp.HasValue && relTemp.Value > 0 && relTemp.Value < 120) ? (int)relTemp.Value : smartTemp;
-                    long? poh = (relPoh.HasValue && relPoh.Value > 0) ? (long)relPoh.Value : smartPoh;
+                    int? temp = nvmeTemp ?? ((relTemp.HasValue && relTemp.Value > 0 && relTemp.Value < 120) ? (int)relTemp.Value : smartTemp);
+                    long? poh = nvmePoh ?? ((relPoh.HasValue && relPoh.Value > 0) ? (long)relPoh.Value : smartPoh);
 
                     // Resolve honest Health Percentage
                     int healthPercent = 100;
-                    if (relWear.HasValue && relWear.Value <= 100)
+                    if (nvmeWear.HasValue && nvmeWear.Value <= 100)
+                    {
+                        healthPercent = Math.Clamp(100 - nvmeWear.Value, 0, 100);
+                    }
+                    else if (relWear.HasValue && relWear.Value <= 100)
                     {
                         healthPercent = Math.Clamp(100 - (int)relWear.Value, 0, 100);
                     }
@@ -157,10 +202,10 @@ public sealed class DiskProbeService
 
                     // Format Read/Write Errors
                     ulong readErr = relReadErr ?? 0;
-                    ulong writeErr = relWriteErr ?? 0;
+                    ulong writeErr = relWriteErr ?? nvmeErrors ?? 0;
                     string errSummary = $"R: {readErr:N0} / W: {writeErr:N0}";
 
-                    // Health status word matching percentage and color
+                    // Health status word
                     string statusWord = isRussian
                         ? (healthPercent >= 90 ? "Отличное" : healthPercent >= 70 ? "Хорошее" : healthPercent >= 50 ? "В норме" : "Предупреждение")
                         : (healthPercent >= 90 ? "Excellent" : healthPercent >= 70 ? "Good" : healthPercent >= 50 ? "Fair" : "Warning");
@@ -200,6 +245,94 @@ public sealed class DiskProbeService
                 Warnings = warnings
             };
         }, cancellationToken);
+    }
+
+    private static (int? temp, long? poh, int? wear, ulong? errors) ReadNvmeSmartIoctl(string driveIndex)
+    {
+        try
+        {
+            string drivePath = $@"\\.\PhysicalDrive{driveIndex}";
+            using var handle = CreateFile(
+                drivePath,
+                0x80000000 | 0x40000000, // GENERIC_READ | GENERIC_WRITE
+                0x00000001 | 0x00000002, // FILE_SHARE_READ | FILE_SHARE_WRITE
+                IntPtr.Zero,
+                3, // OPEN_EXISTING
+                0,
+                IntPtr.Zero);
+
+            if (handle.IsInvalid) return (null, null, null, null);
+
+            int querySize = 40;
+            IntPtr inBuffer = Marshal.AllocHGlobal(querySize);
+            Marshal.WriteInt32(inBuffer, 0, 49); // StorageDeviceProtocolSpecificProperty = 49
+            Marshal.WriteInt32(inBuffer, 4, 0);  // PropertyStandardQuery = 0
+
+            IntPtr protocolDataPtr = IntPtr.Add(inBuffer, 8);
+            Marshal.WriteInt32(protocolDataPtr, 0, 7);   // ProtocolTypeNvme = 7
+            Marshal.WriteInt32(protocolDataPtr, 4, 1);   // NVMeDataTypeLogPage = 1
+            Marshal.WriteInt32(protocolDataPtr, 8, 2);   // LogPage 0x02 (SMART / Health Information)
+            Marshal.WriteInt32(protocolDataPtr, 12, 0);  // SubValue = 0
+            Marshal.WriteInt32(protocolDataPtr, 16, 40); // Offset = 40
+            Marshal.WriteInt32(protocolDataPtr, 20, 512);// Length = 512
+
+            int outBufferSize = 40 + 512;
+            IntPtr outBuffer = Marshal.AllocHGlobal(outBufferSize);
+
+            bool success = DeviceIoControl(
+                handle,
+                0x002D1400, // IOCTL_STORAGE_QUERY_PROPERTY
+                inBuffer,
+                (uint)querySize,
+                outBuffer,
+                (uint)outBufferSize,
+                out uint bytesReturned,
+                IntPtr.Zero);
+
+            int? temp = null;
+            long? poh = null;
+            int? wear = null;
+            ulong? errors = null;
+
+            if (success && bytesReturned >= 100)
+            {
+                byte[] outBytes = new byte[outBufferSize];
+                Marshal.Copy(outBuffer, outBytes, 0, outBufferSize);
+
+                byte[] nvmeLog = new byte[512];
+                Array.Copy(outBytes, 40, nvmeLog, 0, 512);
+
+                ushort compTempK = BitConverter.ToUInt16(nvmeLog, 1);
+                if (compTempK > 200 && compTempK < 400)
+                {
+                    temp = compTempK - 273;
+                }
+
+                byte pctUsed = nvmeLog[5];
+                if (pctUsed <= 100)
+                {
+                    wear = pctUsed;
+                }
+
+                ulong p = BitConverter.ToUInt64(nvmeLog, 128);
+                if (p > 0 && p < 10000000)
+                {
+                    poh = (long)p;
+                }
+
+                ulong err = BitConverter.ToUInt64(nvmeLog, 160);
+                errors = err;
+            }
+
+            Marshal.FreeHGlobal(inBuffer);
+            Marshal.FreeHGlobal(outBuffer);
+
+            return (temp, poh, wear, errors);
+        }
+        catch
+        {
+            return (null, null, null, null);
+        }
     }
 
     private static Dictionary<string, List<VolumeInfo>> GetLogicalVolumeMap()
@@ -294,7 +427,6 @@ public sealed class DiskProbeService
                 int? wear = null;
                 int healthLoss = 0;
 
-                // ATA SMART attribute table is 30 entries of 12 bytes starting at offset 2 (up to offset 362)
                 for (int i = 2; i <= 350; i += 12)
                 {
                     byte attrId = bytes[i];
@@ -303,38 +435,32 @@ public sealed class DiskProbeService
                     byte normValue = bytes[i + 3];
                     uint rawVal = BitConverter.ToUInt32(bytes, i + 5);
 
-                    // Attr 9: Power-On Hours
                     if (attrId == 9 && rawVal > 0 && rawVal < 1000000)
                     {
                         poh = (int)rawVal;
                     }
 
-                    // Attr 194 or 190: Temperature
                     if ((attrId == 194 || attrId == 190) && rawVal > 0 && rawVal < 120)
                     {
                         temp = (int)(rawVal & 0xFF);
                         if (temp == 0 && normValue > 0 && normValue < 120) temp = normValue;
                     }
 
-                    // Attr 231 (0xE7), 233 (0xE9), 177 (0xB1), 169 (0xA9): SSD Wear / Life remaining %
                     if (attrId == 231 || attrId == 233 || attrId == 177 || attrId == 169)
                     {
                         if (normValue > 0 && normValue <= 100) wear = 100 - normValue;
                     }
 
-                    // Attr 5: Reallocated Sectors Count (HDD health degradation)
                     if (attrId == 5 && normValue <= 100 && rawVal > 0)
                     {
                         healthLoss += Math.Min(50, (int)rawVal * 2);
                     }
 
-                    // Attr 197: Current Pending Sectors
                     if (attrId == 197 && normValue <= 100 && rawVal > 0)
                     {
                         healthLoss += Math.Min(30, (int)rawVal * 5);
                     }
 
-                    // Attr 198: Offline Uncorrectable Sectors
                     if (attrId == 198 && normValue <= 100 && rawVal > 0)
                     {
                         healthLoss += Math.Min(30, (int)rawVal * 5);

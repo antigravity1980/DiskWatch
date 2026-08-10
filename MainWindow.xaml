@@ -1,7 +1,7 @@
 <Window x:Class="DiskWatch.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="DiskWatch — Здоровье дисков" Height="760" Width="1160" MinHeight="620" MinWidth="900"
+        Title="DiskWatch — Здоровье дисков" Height="780" Width="1200" MinHeight="620" MinWidth="900"
         WindowStartupLocation="CenterScreen" Icon="Assets/app_icon.ico" Background="#0F141C">
     <Grid Margin="20">
         <Grid.RowDefinitions>
@@ -181,14 +181,20 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <!-- Tray Toggle Checkbox -->
+                    <CheckBox Content="{Binding Strings.ShowInTray}" IsChecked="{Binding ShowInTray}" VerticalAlignment="Center" Margin="0,0,16,0"/>
+
                     <!-- Tray Disk Selector -->
-                    <StackPanel Orientation="Horizontal" Margin="0,0,20,0" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding Strings.TrayDiskSelectorLabel}" Foreground="#CBD5E1" FontSize="13" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                        <ComboBox Width="200" ItemsSource="{Binding TrayOptions}" SelectedValue="{Binding SelectedTrayDiskSerial}" SelectedValuePath="Serial" DisplayMemberPath="DisplayText" VerticalAlignment="Center"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,16,0" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Strings.TrayDiskSelectorLabel}" Foreground="#CBD5E1" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <ComboBox Width="190" ItemsSource="{Binding TrayOptions}" SelectedValue="{Binding SelectedTrayDiskSerial}" SelectedValuePath="Serial" DisplayMemberPath="DisplayText" VerticalAlignment="Center"/>
                     </StackPanel>
 
-                    <!-- Tray Toggle Checkbox -->
-                    <CheckBox Content="{Binding Strings.ShowInTray}" IsChecked="{Binding ShowInTray}" VerticalAlignment="Center"/>
+                    <!-- Tray Metric Selector (Health vs Temp) -->
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Strings.TrayMetricLabel}" Foreground="#CBD5E1" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <ComboBox Width="180" ItemsSource="{Binding TrayMetricOptions}" SelectedValue="{Binding TrayMetricType}" SelectedValuePath="MetricType" DisplayMemberPath="DisplayText" VerticalAlignment="Center"/>
+                    </StackPanel>
                 </StackPanel>
             </Grid>
         </Border>

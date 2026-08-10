@@ -27,28 +27,28 @@ jobs:
       - name: Build Project (Release)
         run: dotnet build DiskWatch.csproj -c Release --no-restore
 
-      - name: Publish Windows x64 (Framework Dependent)
+      - name: Publish Windows x64 (Full Distribution / Installer Package)
         run: |
-          dotnet publish DiskWatch.csproj -c Release -r win-x64 --self-contained false /p:PublishSingleFile=true /p:IncludeNativeLibrariesForSelfExtract=true -o publish/win-x64-dependent
+          dotnet publish DiskWatch.csproj -c Release -r win-x64 --self-contained false /p:PublishSingleFile=true /p:IncludeNativeLibrariesForSelfExtract=true -o publish/win-x64-installer
 
-      - name: Publish Windows x64 (Self-Contained Portable)
+      - name: Publish Windows x64 (Standalone Portable Package)
         run: |
           dotnet publish DiskWatch.csproj -c Release -r win-x64 --self-contained true /p:PublishSingleFile=true /p:IncludeNativeLibrariesForSelfExtract=true -o publish/win-x64-portable
 
       - name: Compress Build Artifacts
         shell: powershell
         run: |
-          Compress-Archive -Path publish/win-x64-dependent/* -DestinationPath DiskWatch-win-x64-dependent.zip
-          Compress-Archive -Path publish/win-x64-portable/* -DestinationPath DiskWatch-win-x64-portable.zip
+          Compress-Archive -Path publish/win-x64-installer/* -DestinationPath DiskWatch-Full-Installer-win-x64.zip
+          Compress-Archive -Path publish/win-x64-portable/* -DestinationPath DiskWatch-Standalone-Portable-win-x64.zip
 
-      - name: Upload Dependent Build Artifact
+      - name: Upload Full Installer Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DiskWatch-win-x64-dependent
-          path: DiskWatch-win-x64-dependent.zip
+          name: DiskWatch-Full-Installer-win-x64
+          path: DiskWatch-Full-Installer-win-x64.zip
 
-      - name: Upload Portable Build Artifact
+      - name: Upload Standalone Portable Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DiskWatch-win-x64-portable
-          path: DiskWatch-win-x64-portable.zip
+          name: DiskWatch-Standalone-Portable-win-x64
+          path: DiskWatch-Standalone-Portable-win-x64.zip

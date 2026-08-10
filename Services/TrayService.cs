@@ -59,10 +59,13 @@ public sealed class TrayService : IDisposable
 
         DiskInfo targetDisk = disks[0];
         string selectedSerial = viewModel.SelectedTrayDiskSerial;
+        string metricType = viewModel.TrayMetricType;
 
         if (selectedSerial == "auto_min")
         {
-            targetDisk = disks.OrderBy(d => d.HealthPercent).First();
+            targetDisk = metricType == "temperature"
+                ? disks.OrderByDescending(d => d.TemperatureValue ?? 0).First()
+                : disks.OrderBy(d => d.HealthPercent).First();
         }
         else
         {
@@ -71,11 +74,11 @@ public sealed class TrayService : IDisposable
             else targetDisk = disks.OrderBy(d => d.HealthPercent).First();
         }
 
-        // Render ultra-readable high contrast percentage icon
-        RenderHighContrastTrayIcon(targetDisk.HealthPercent);
+        // Render ultra-readable high contrast percentage or temperature icon
+        RenderHighContrastTrayIcon(targetDisk, metricType);
 
         // Hover ToolTip
-        string tooltip = $"DiskWatch ({targetDisk.HealthPercent}%)\n";
+        string tooltip = $"DiskWatch ({targetDisk.Name})\n";
         foreach (var d in disks.Take(3))
         {
             string line = $"{d.Name}: {d.HealthPercent}% ({d.Temperature})\n";
@@ -84,7 +87,7 @@ public sealed class TrayService : IDisposable
         _icon.Text = tooltip.TrimEnd();
     }
 
-    private void RenderHighContrastTrayIcon(int healthPercent)
+    private void RenderHighContrastTrayIcon(DiskInfo disk, string metricType)
     {
         const int size = 32;
         using var bitmap = new Bitmap(size, size);
@@ -95,21 +98,49 @@ public sealed class TrayService : IDisposable
 
         Color bgColor;
         Color textColor;
+        string text;
 
-        if (healthPercent >= 90)
+        if (metricType == "temperature")
         {
-            bgColor = Color.FromArgb(255, 0, 230, 118);  // Bright Green
-            textColor = Color.Black;                     // High contrast solid black
-        }
-        else if (healthPercent >= 70)
-        {
-            bgColor = Color.FromArgb(255, 255, 214, 0);  // Bright Yellow
-            textColor = Color.Black;
+            int temp = disk.TemperatureValue ?? 0;
+            text = temp > 0 ? $"{temp}°" : "—";
+
+            if (temp > 55)
+            {
+                bgColor = Color.FromArgb(255, 255, 23, 68);  // Red (>55 C)
+                textColor = Color.White;
+            }
+            else if (temp > 42)
+            {
+                bgColor = Color.FromArgb(255, 255, 214, 0);  // Yellow (43-55 C)
+                textColor = Color.Black;
+            }
+            else
+            {
+                bgColor = Color.FromArgb(255, 0, 230, 118);  // Green (<=42 C)
+                textColor = Color.Black;
+            }
         }
         else
         {
-            bgColor = Color.FromArgb(255, 255, 23, 68);  // Bright Red
-            textColor = Color.White;
+            int health = disk.HealthPercent;
+            text = health.ToString();
+
+            if (health >= 90)
+            {
+                bgColor = Color.FromArgb(255, 0, 230, 118);  // Bright Green
+                textColor = Color.Black;                     // High contrast solid black
+            }
+            else if (health >= 70)
+            {
+                bgColor = Color.FromArgb(255, 255, 214, 0);  // Bright Yellow
+                textColor = Color.Black;
+            }
+            else
+            {
+                bgColor = Color.FromArgb(255, 255, 23, 68);  // Bright Red
+                textColor = Color.White;
+            }
         }
 
         // Solid filled rounded rectangle (maximizes drawing area for text)
@@ -119,8 +150,7 @@ public sealed class TrayService : IDisposable
         }
 
         // Draw crisp bold text filling the square canvas
-        string text = healthPercent.ToString();
-        float fontSize = healthPercent >= 100 ? 15f : 18f;
+        float fontSize = text.Length >= 3 ? 14f : 17f;
 
         Font font;
         try
