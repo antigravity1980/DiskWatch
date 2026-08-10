@@ -120,7 +120,7 @@ public sealed class DiskProbeService
                     }
                     else if (smartWear.HasValue && smartWear.Value <= 100)
                     {
-                        healthPercent = Math.Clamp(100 - smartWear.Value.Value, 0, 100);
+                        healthPercent = Math.Clamp(100 - smartWear.Value, 0, 100);
                     }
 
                     if (healthLoss > 0)
