@@ -555,7 +555,7 @@ public sealed class DiskProbeService
             IntPtr sptPtr = Marshal.AllocHGlobal(sptSize);
             Marshal.StructureToPtr(spt, sptPtr, false);
 
-            bool ok = DeviceIoControl(handle, IOCTL_SCSI_PASS_THROUGH_DIRECT, sptPtr, (uint)sptSize, (uint)sptSize, out uint returned, IntPtr.Zero);
+            bool ok = DeviceIoControl(handle, IOCTL_SCSI_PASS_THROUGH_DIRECT, sptPtr, (uint)sptSize, sptPtr, (uint)sptSize, out uint returned, IntPtr.Zero);
             int? temp = null;
             long? poh = null;
             int? wear = null;
@@ -618,7 +618,7 @@ public sealed class DiskProbeService
             IntPtr ataPtr = Marshal.AllocHGlobal(ataSize);
             Marshal.StructureToPtr(ata, ataPtr, false);
 
-            bool ok = DeviceIoControl(handle, IOCTL_ATA_PASS_THROUGH_DIRECT, ataPtr, (uint)ataSize, (uint)ataSize, out uint returned, IntPtr.Zero);
+            bool ok = DeviceIoControl(handle, IOCTL_ATA_PASS_THROUGH_DIRECT, ataPtr, (uint)ataSize, ataPtr, (uint)ataSize, out uint returned, IntPtr.Zero);
             int? temp = null;
             long? poh = null;
             int? wear = null;
