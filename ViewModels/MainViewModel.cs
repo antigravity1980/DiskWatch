@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Security.Principal;
-using System.Windows;
 using System.Windows.Threading;
 using DiskWatch.Models;
 using DiskWatch.Services;
@@ -80,7 +79,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
         Strings.SetLanguage(_language);
         RefreshCommand = new RelayCommand(RefreshAsync, () => !IsLoading);
-        RunAsAdminCommand = new RelayCommand(RunAsAdmin);
+        RunAsAdminCommand = new RelayCommand(RunAsAdminAsync);
         StatusText = _language.StartsWith("ru") ? "Готово к проверке." : "Ready to check.";
         RebuildMetricOptions();
 
@@ -210,7 +209,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
-    private void RunAsAdmin()
+    private Task RunAsAdminAsync()
     {
         try
         {
@@ -224,13 +223,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
                     Verb = "runas"
                 };
                 Process.Start(psi);
-                Application.Current.Shutdown();
+                System.Windows.Application.Current.Shutdown();
             }
         }
         catch
         {
             // User canceled UAC prompt
         }
+        return Task.CompletedTask;
     }
 
     private void RebuildTrayOptions()
