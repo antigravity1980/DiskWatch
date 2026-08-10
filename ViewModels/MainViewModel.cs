@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using System.Windows.Threading;
 using DiskWatch.Models;
 using DiskWatch.Services;
 
@@ -23,6 +24,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private readonly SettingsService _settingsService;
     private readonly DiskProbeService _probe;
     private readonly AppSettings _settings;
+    private readonly DispatcherTimer _autoRefreshTimer;
     private string _statusText = "";
     private string _trimText = "";
     private bool _showInTray;
@@ -56,6 +58,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
         RefreshCommand = new RelayCommand(RefreshAsync, () => !IsLoading);
         StatusText = _language.StartsWith("ru") ? "Готово к проверке." : "Ready to check.";
         RebuildMetricOptions();
+
+        // Background Auto-Refresh Timer (every 60 seconds for real-time monitoring)
+        _autoRefreshTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(60)
+        };
+        _autoRefreshTimer.Tick += async (_, _) => await RefreshAsync();
+        _autoRefreshTimer.Start();
     }
 
     public bool IsLoading
