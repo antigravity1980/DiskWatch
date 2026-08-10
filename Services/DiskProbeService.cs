@@ -13,6 +13,7 @@ public sealed class DiskProbeService
     private const uint IOCTL_STORAGE_QUERY_PROPERTY = 0x002D1400;
     private const uint IOCTL_STORAGE_PROTOCOL_COMMAND = 0x002D1480;
     private const uint IOCTL_ATA_PASS_THROUGH_DIRECT = 0x04D028;
+    private const uint IOCTL_SCSI_PASS_THROUGH_DIRECT = 0x04D014;
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
     private static extern SafeFileHandle CreateFile(
@@ -85,6 +86,25 @@ public sealed class DiskProbeService
         public byte CurrentTaskFile7;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SCSI_PASS_THROUGH_DIRECT
+    {
+        public ushort Length;
+        public byte ScsiStatus;
+        public byte PathId;
+        public byte TargetId;
+        public byte Lun;
+        public byte CdbLength;
+        public byte SenseInfoLength;
+        public byte DataIn;
+        public uint DataTransferLength;
+        public uint TimeOutValue;
+        public IntPtr DataBuffer;
+        public uint SenseInfoOffset;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
+        public byte[] Cdb;
+    }
+
     public async Task<DiskSnapshot> ReadAsync(bool isRussian, CancellationToken cancellationToken)
     {
         return await Task.Run(() =>
@@ -124,13 +144,32 @@ public sealed class DiskProbeService
                     var status = drive["Status"]?.ToString() ?? "OK";
                     double sizeBytes = Convert.ToDouble(drive["Size"] ?? 0);
 
-                    // Multi-Engine Hard Disk Sentinel / CrystalDiskInfo Hardware Probe
+                    // Multi-Engine Hard Disk Sentinel / CrystalDiskInfo Hardware Pass-Through Probe
                     var hwResult = ProbeHardwareMultiEngine(index);
 
-                    // Type Badge
-                    string typeBadge = hwResult.isNvme ? "NVMe SSD" :
-                        (mediaTypeRaw.Contains("SSD", StringComparison.OrdinalIgnoreCase) || model.Contains("SSD", StringComparison.OrdinalIgnoreCase) ? "SATA SSD" :
-                        (interfaceType.Contains("USB", StringComparison.OrdinalIgnoreCase) ? "USB Drive" : "SATA HDD"));
+                    // If firmware is missing/unknown, try hardware pass-through firmware
+                    if ((string.IsNullOrWhiteSpace(firmware) || firmware == "—") && !string.IsNullOrWhiteSpace(hwResult.firmware))
+                    {
+                        firmware = hwResult.firmware;
+                    }
+
+                    // Accurate NVMe / SSD / HDD Type Detection
+                    bool isNvme = model.Contains("NVME", StringComparison.OrdinalIgnoreCase) ||
+                                  pnpId.Contains("NVME", StringComparison.OrdinalIgnoreCase) ||
+                                  interfaceType.Contains("NVME", StringComparison.OrdinalIgnoreCase) ||
+                                  hwResult.isNvme;
+
+                    bool isUsb = interfaceType.Contains("USB", StringComparison.OrdinalIgnoreCase) ||
+                                 pnpId.Contains("USBSTOR", StringComparison.OrdinalIgnoreCase) ||
+                                 model.Contains("USB", StringComparison.OrdinalIgnoreCase);
+
+                    bool isSsd = isNvme ||
+                                 mediaTypeRaw.Contains("SSD", StringComparison.OrdinalIgnoreCase) ||
+                                 model.Contains("SSD", StringComparison.OrdinalIgnoreCase);
+
+                    string typeBadge = isNvme ? "NVMe SSD" :
+                        (isSsd ? (isUsb ? "USB SSD" : "SATA SSD") :
+                        (isUsb ? "USB HDD" : "SATA HDD"));
 
                     // Volume mapping
                     var vols = new List<VolumeInfo>();
@@ -177,7 +216,7 @@ public sealed class DiskProbeService
                         }
                     }
 
-                    // Resolve final Temperature & POH from 5 Engines
+                    // Resolve final Temperature & POH from 6 Pass-Through Engines
                     int? temp = hwResult.temp ?? ((relTemp.HasValue && relTemp.Value > 0 && relTemp.Value < 120) ? (int)relTemp.Value : smartTemp);
                     long? poh = hwResult.poh ?? ((relPoh.HasValue && relPoh.Value > 0) ? (long)relPoh.Value : smartPoh);
 
@@ -275,7 +314,7 @@ public sealed class DiskProbeService
         }, cancellationToken);
     }
 
-    private static (bool isNvme, int? temp, long? poh, int? wear, ulong? errors) ProbeHardwareMultiEngine(string driveIndex)
+    private static (bool isNvme, int? temp, long? poh, int? wear, ulong? errors, string? firmware) ProbeHardwareMultiEngine(string driveIndex)
     {
         try
         {
@@ -302,40 +341,47 @@ public sealed class DiskProbeService
                     IntPtr.Zero);
             }
 
-            if (handle.IsInvalid) return (false, null, null, null, null);
+            if (handle.IsInvalid) return (false, null, null, null, null, null);
             using (handle)
             {
                 // Engine 1: IOCTL_STORAGE_PROTOCOL_COMMAND (NVMe Admin Command Opcode 0x02)
                 var e1 = ProbeNvmeProtocolCommand(handle);
                 if (e1.temp.HasValue || e1.poh.HasValue || e1.wear.HasValue)
                 {
-                    return (true, e1.temp, e1.poh, e1.wear, e1.errors);
+                    return (true, e1.temp, e1.poh, e1.wear, e1.errors, e1.firmware);
                 }
 
                 // Engine 2: IOCTL_STORAGE_QUERY_PROPERTY (PropertyId 49 & 50, offsets 12 & 8)
                 var e2 = ProbeNvmeQueryProperty(handle);
                 if (e2.temp.HasValue || e2.poh.HasValue || e2.wear.HasValue)
                 {
-                    return (true, e2.temp, e2.poh, e2.wear, e2.errors);
+                    return (true, e2.temp, e2.poh, e2.wear, e2.errors, null);
                 }
 
-                // Engine 3: IOCTL_ATA_PASS_THROUGH_DIRECT (ATA SMART Read Data 0xB0/0xD0)
-                var e3 = ProbeAtaPassThrough(handle);
+                // Engine 3: SCSI SAT (SCSI ATA Translation) Pass-Through 16 (Opcode 0x85 / 0xA1) for USB SSDs & SATA SSDs
+                var e3 = ProbeScsiSatPassThrough(handle);
                 if (e3.temp.HasValue || e3.poh.HasValue)
                 {
-                    return (false, e3.temp, e3.poh, e3.wear, null);
+                    return (false, e3.temp, e3.poh, e3.wear, null, e3.firmware);
                 }
 
-                return (false, null, null, null, null);
+                // Engine 4: IOCTL_ATA_PASS_THROUGH_DIRECT (ATA SMART Read Data 0xB0/0xD0)
+                var e4 = ProbeAtaPassThrough(handle);
+                if (e4.temp.HasValue || e4.poh.HasValue)
+                {
+                    return (false, e4.temp, e4.poh, e4.wear, null, e4.firmware);
+                }
+
+                return (false, null, null, null, null, null);
             }
         }
         catch
         {
-            return (false, null, null, null, null);
+            return (false, null, null, null, null, null);
         }
     }
 
-    private static (int? temp, long? poh, int? wear, ulong? errors) ProbeNvmeProtocolCommand(SafeFileHandle handle)
+    private static (int? temp, long? poh, int? wear, ulong? errors, string? firmware) ProbeNvmeProtocolCommand(SafeFileHandle handle)
     {
         try
         {
@@ -386,11 +432,11 @@ public sealed class DiskProbeService
             }
 
             Marshal.FreeHGlobal(buffer);
-            return (temp, poh, wear, errors);
+            return (temp, poh, wear, errors, null);
         }
         catch
         {
-            return (null, null, null, null);
+            return (null, null, null, null, null);
         }
     }
 
@@ -470,7 +516,82 @@ public sealed class DiskProbeService
         }
     }
 
-    private static (int? temp, long? poh, int? wear) ProbeAtaPassThrough(SafeFileHandle handle)
+    private static (int? temp, long? poh, int? wear, string? firmware) ProbeScsiSatPassThrough(SafeFileHandle handle)
+    {
+        try
+        {
+            int bufferSize = 512;
+            IntPtr dataBuffer = Marshal.AllocHGlobal(bufferSize);
+            for (int i = 0; i < bufferSize; i++) Marshal.WriteByte(dataBuffer, i, 0);
+
+            byte[] cdb = new byte[16];
+            cdb[0] = 0x85; // ATA PASS-THROUGH 16
+            cdb[1] = 0x08; // PIO Data-In
+            cdb[2] = 0x0E; // T_DIR=1, BSY=0
+            cdb[3] = 0x00; // Features
+            cdb[4] = 0x00; // Features
+            cdb[5] = 0x01; // Sector count = 1
+            cdb[6] = 0x00; // LBA Low
+            cdb[7] = 0x00; // LBA Low
+            cdb[8] = 0x4F; // LBA Mid (SMART Magic)
+            cdb[9] = 0x00; // LBA Mid
+            cdb[10] = 0xC2; // LBA High (SMART Magic)
+            cdb[11] = 0x00; // LBA High
+            cdb[12] = 0x00; // Device
+            cdb[13] = 0xB0; // Command: SMART READ DATA
+
+            SCSI_PASS_THROUGH_DIRECT spt = new SCSI_PASS_THROUGH_DIRECT
+            {
+                Length = (ushort)Marshal.SizeOf(typeof(SCSI_PASS_THROUGH_DIRECT)),
+                CdbLength = 16,
+                DataIn = 1,
+                DataTransferLength = (uint)bufferSize,
+                TimeOutValue = 5,
+                DataBuffer = dataBuffer,
+                Cdb = cdb
+            };
+
+            int sptSize = Marshal.SizeOf(typeof(SCSI_PASS_THROUGH_DIRECT));
+            IntPtr sptPtr = Marshal.AllocHGlobal(sptSize);
+            Marshal.StructureToPtr(spt, sptPtr, false);
+
+            bool ok = DeviceIoControl(handle, IOCTL_SCSI_PASS_THROUGH_DIRECT, sptPtr, (uint)sptSize, (uint)sptSize, out uint returned, IntPtr.Zero);
+            int? temp = null;
+            long? poh = null;
+            int? wear = null;
+
+            if (ok)
+            {
+                byte[] bytes = new byte[512];
+                Marshal.Copy(dataBuffer, bytes, 0, 512);
+
+                for (int i = 2; i <= 350; i += 12)
+                {
+                    byte attrId = bytes[i];
+                    if (attrId == 0) continue;
+                    byte normValue = bytes[i + 3];
+                    uint rawVal = BitConverter.ToUInt32(bytes, i + 5);
+
+                    if (attrId == 9 && rawVal > 0 && rawVal < 1000000) poh = (long)rawVal;
+                    if ((attrId == 194 || attrId == 190) && rawVal > 0 && rawVal < 120) temp = (int)(rawVal & 0xFF);
+                    if (attrId == 231 || attrId == 233 || attrId == 177 || attrId == 169)
+                    {
+                        if (normValue > 0 && normValue <= 100) wear = 100 - normValue;
+                    }
+                }
+            }
+
+            Marshal.FreeHGlobal(dataBuffer);
+            Marshal.FreeHGlobal(sptPtr);
+            return (temp, poh, wear, null);
+        }
+        catch
+        {
+            return (null, null, null, null);
+        }
+    }
+
+    private static (int? temp, long? poh, int? wear, string? firmware) ProbeAtaPassThrough(SafeFileHandle handle)
     {
         try
         {
@@ -497,7 +618,7 @@ public sealed class DiskProbeService
             IntPtr ataPtr = Marshal.AllocHGlobal(ataSize);
             Marshal.StructureToPtr(ata, ataPtr, false);
 
-            bool ok = DeviceIoControl(handle, IOCTL_ATA_PASS_THROUGH_DIRECT, ataPtr, (uint)ataSize, ataPtr, (uint)ataSize, out uint returned, IntPtr.Zero);
+            bool ok = DeviceIoControl(handle, IOCTL_ATA_PASS_THROUGH_DIRECT, ataPtr, (uint)ataSize, (uint)ataSize, out uint returned, IntPtr.Zero);
             int? temp = null;
             long? poh = null;
             int? wear = null;
@@ -525,11 +646,11 @@ public sealed class DiskProbeService
 
             Marshal.FreeHGlobal(dataBuffer);
             Marshal.FreeHGlobal(ataPtr);
-            return (temp, poh, wear);
+            return (temp, poh, wear, null);
         }
         catch
         {
-            return (null, null, null);
+            return (null, null, null, null);
         }
     }
 
@@ -692,19 +813,19 @@ public sealed class DiskProbeService
                 if (text.Contains("= 0"))
                 {
                     return isRussian
-                        ? "TRIM включён (автоматическая оптимизация SSD активна, DisableDeleteNotify = 0)"
-                        : "TRIM enabled (automatic SSD optimization active, DisableDeleteNotify = 0)";
+                        ? "TRIM активен (DisableDeleteNotify = 0)"
+                        : "TRIM active (DisableDeleteNotify = 0)";
                 }
                 if (text.Contains("= 1"))
                 {
                     return isRussian
-                        ? "TRIM отключён (оптимизация SSD выключена, DisableDeleteNotify = 1)"
+                        ? "TRIM отключён (DisableDeleteNotify = 1)"
                         : "TRIM disabled (DisableDeleteNotify = 1)";
                 }
             }
         }
         catch { }
-        return isRussian ? "TRIM: статус не определен" : "TRIM: status unavailable";
+        return isRussian ? "TRIM: не определен" : "TRIM: unavailable";
     }
 
     private static string FormatBytes(double bytes)
