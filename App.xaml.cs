@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Windows;
 using DiskWatch.Services;
@@ -11,12 +12,20 @@ public partial class App : System.Windows.Application
 {
     private static bool _isExiting;
 
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(
+        IntPtr TokenHandle,
+        int TokenInformationClass,
+        IntPtr TokenInformation,
+        int TokenInformationLength,
+        out int ReturnLength);
+
     protected override void OnStartup(StartupEventArgs e)
     {
         bool startMinimized = e.Args.Any(a => string.Equals(a, "--autostart", StringComparison.OrdinalIgnoreCase) || string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase));
 
-        // Enforce UAC Administrator Elevation on Startup
-        if (!IsAdministrator())
+        // Enforce REAL Full UAC Token Elevation on Startup
+        if (!IsFullyElevatedAdmin())
         {
             try
             {
@@ -36,7 +45,7 @@ public partial class App : System.Windows.Application
             }
             catch
             {
-                // User declined UAC elevation
+                // User declined UAC elevation prompt
             }
             Shutdown();
             return;
@@ -86,11 +95,30 @@ public partial class App : System.Windows.Application
         _ = viewModel.RefreshAsync();
     }
 
-    private static bool IsAdministrator()
+    public static bool IsFullyElevatedAdmin()
     {
         try
         {
             using var identity = WindowsIdentity.GetCurrent();
+            if (identity.Token == IntPtr.Zero) return false;
+
+            int elevationTypeSize = sizeof(int);
+            IntPtr elevationTypePtr = Marshal.AllocHGlobal(elevationTypeSize);
+            try
+            {
+                // TokenElevationType = 18
+                if (GetTokenInformation(identity.Token, 18, elevationTypePtr, elevationTypeSize, out _))
+                {
+                    int elevationType = Marshal.ReadInt32(elevationTypePtr);
+                    // 2 = TokenElevationTypeFull (Full UAC Elevation!)
+                    if (elevationType == 2) return true;
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(elevationTypePtr);
+            }
+
             var principal = new WindowsPrincipal(identity);
             return principal.IsInRole(WindowsBuiltInRole.Administrator);
         }

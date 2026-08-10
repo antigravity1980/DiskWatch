@@ -49,22 +49,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public RelayCommand RefreshCommand { get; }
     public RelayCommand RunAsAdminCommand { get; }
 
-    public bool IsAdmin
-    {
-        get
-        {
-            try
-            {
-                using var identity = WindowsIdentity.GetCurrent();
-                var principal = new WindowsPrincipal(identity);
-                return principal.IsInRole(WindowsBuiltInRole.Administrator);
-            }
-            catch
-            {
-                return false;
-            }
-        }
-    }
+    public bool IsAdmin => App.IsFullyElevatedAdmin();
 
     public bool IsNotAdmin => !IsAdmin;
 

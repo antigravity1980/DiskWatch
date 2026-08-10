@@ -215,7 +215,7 @@
                     <!-- Tray Disk Selector -->
                     <StackPanel Orientation="Horizontal" Margin="0,4,24,4" VerticalAlignment="Center">
                         <TextBlock Text="{Binding Strings.TrayDiskSelectorLabel}" Foreground="#CBD5E1" FontSize="12" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                        <ComboBox Width="230" ItemsSource="{Binding TrayOptions}" SelectedValue="{Binding SelectedTrayDiskSerial}" SelectedValuePath="Serial" DisplayMemberPath="DisplayText" VerticalAlignment="Center"/>
+                        <ComboBox Width="260" ItemsSource="{Binding TrayOptions}" SelectedValue="{Binding SelectedTrayDiskSerial}" SelectedValuePath="Serial" DisplayMemberPath="DisplayText" VerticalAlignment="Center"/>
                     </StackPanel>
 
                     <!-- Tray Metric Selector (Health vs Temp) -->
