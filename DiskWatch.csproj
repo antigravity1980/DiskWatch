@@ -9,6 +9,7 @@
     <AssemblyName>DiskWatch</AssemblyName>
     <RootNamespace>DiskWatch</RootNamespace>
     <ApplicationIcon>Assets\app_icon.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="Assets\app_icon.ico" />

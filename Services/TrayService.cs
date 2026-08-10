@@ -112,24 +112,35 @@ public sealed class TrayService : IDisposable
             textColor = Color.White;
         }
 
-        // Solid filled circle
+        // Solid filled rounded rectangle (maximizes drawing area for text)
         using (var bgBrush = new SolidBrush(bgColor))
         {
-            g.FillEllipse(bgBrush, 0, 0, size, size);
+            g.FillRectangle(bgBrush, 0, 0, size, size);
         }
 
-        // Draw crisp bold text
+        // Draw crisp bold text filling the square canvas
         string text = healthPercent.ToString();
-        float fontSize = healthPercent >= 100 ? 13f : 15f;
+        float fontSize = healthPercent >= 100 ? 15f : 18f;
 
-        using var font = new Font("Arial Black", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var textBrush = new SolidBrush(textColor);
+        Font font;
+        try
+        {
+            font = new Font("Impact", fontSize, FontStyle.Regular, GraphicsUnit.Pixel);
+        }
+        catch
+        {
+            font = new Font("Arial Black", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+        }
 
-        var textSize = g.MeasureString(text, font);
-        float x = (size - textSize.Width) / 2f;
-        float y = (size - textSize.Height) / 2f - 0.5f;
+        using (font)
+        using (var textBrush = new SolidBrush(textColor))
+        {
+            var textSize = g.MeasureString(text, font);
+            float x = (size - textSize.Width) / 2f;
+            float y = (size - textSize.Height) / 2f;
 
-        g.DrawString(text, font, textBrush, x, y);
+            g.DrawString(text, font, textBrush, x, y);
+        }
 
         IntPtr hIcon = bitmap.GetHicon();
         Icon icon = Icon.FromHandle(hIcon);

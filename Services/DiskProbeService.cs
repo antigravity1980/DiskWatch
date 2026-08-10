@@ -16,13 +16,16 @@ public sealed class DiskProbeService
             var diskList = new List<DiskInfo>();
             var warnings = new List<string>();
 
-            // 1. Partition Mapping (DiskDrive -> DiskPartition -> LogicalDisk)
+            // 1. Map Logical Volumes (C:, D:) to Physical Disks
             var volumeMap = GetLogicalVolumeMap();
 
-            // 2. SMART Data Extraction (root\wmi -> MSStorageDriver_FailurePredictData)
+            // 2. Fetch StorageReliabilityCounters (Admin WMI MSFT_StorageReliabilityCounter)
+            var reliabilityMap = GetStorageReliabilityMap();
+
+            // 3. Fetch SMART Data (Admin WMI MSStorageDriver_FailurePredictData)
             var smartDataMap = GetSmartDataMap();
 
-            // 3. Physical Disk Query via WMI Win32_DiskDrive
+            // 4. Query Physical Disks via Win32_DiskDrive
             try
             {
                 using var driveSearcher = new ManagementObjectSearcher(@"SELECT * FROM Win32_DiskDrive");
@@ -32,8 +35,8 @@ public sealed class DiskProbeService
                     var index = drive["Index"]?.ToString() ?? "";         // e.g. "0"
                     var model = (drive["Model"]?.ToString() ?? "Storage Drive").Trim();
                     var serial = (drive["SerialNumber"]?.ToString() ?? "—").Trim();
-                    
-                    // Clean serial from glued status text
+
+                    // Clean serial string from glued status text
                     if (serial.EndsWith(" Healthy", StringComparison.OrdinalIgnoreCase))
                     {
                         serial = serial[..^8].Trim();
@@ -45,9 +48,9 @@ public sealed class DiskProbeService
                     var status = drive["Status"]?.ToString() ?? "OK";
                     double sizeBytes = Convert.ToDouble(drive["Size"] ?? 0);
 
-                    // Identify drive type badge
+                    // Type Badge
                     string typeBadge = "SATA HDD";
-                    if (interfaceType.Contains("NVMe", StringComparison.OrdinalIgnoreCase) || model.Contains("NVMe", StringComparison.OrdinalIgnoreCase) || model.Contains("SSD", StringComparison.OrdinalIgnoreCase))
+                    if (interfaceType.Contains("NVMe", StringComparison.OrdinalIgnoreCase) || model.Contains("NVMe", StringComparison.OrdinalIgnoreCase))
                     {
                         typeBadge = "NVMe SSD";
                     }
@@ -59,41 +62,65 @@ public sealed class DiskProbeService
                     {
                         typeBadge = "USB Drive";
                     }
-                    else if (mediaTypeRaw.Contains("Fixed", StringComparison.OrdinalIgnoreCase))
-                    {
-                        typeBadge = "SATA HDD";
-                    }
 
-                    // Lookup Volumes
+                    // Volume mapping
                     var vols = new List<VolumeInfo>();
                     if (volumeMap.TryGetValue(deviceId, out var vList)) vols = vList;
                     else if (volumeMap.TryGetValue(index, out vList)) vols = vList;
 
-                    // Lookup SMART metrics
-                    int? temp = null;
-                    int? poh = null;
-                    int? wear = null;
+                    // Reliability counters
+                    uint? relTemp = null;
+                    ulong? relPoh = null;
+                    byte? relWear = null;
+                    ulong? relReadErr = null;
+                    ulong? relWriteErr = null;
+
+                    foreach (var kvp in reliabilityMap)
+                    {
+                        if (kvp.Key == index || kvp.Key == deviceId || (!string.IsNullOrWhiteSpace(serial) && serial != "—" && kvp.Key.Contains(serial, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            relTemp = kvp.Value.temp;
+                            relPoh = kvp.Value.poh;
+                            relWear = kvp.Value.wear;
+                            relReadErr = kvp.Value.readErr;
+                            relWriteErr = kvp.Value.writeErr;
+                            break;
+                        }
+                    }
+
+                    // SMART Vendor Data
+                    int? smartTemp = null;
+                    int? smartPoh = null;
+                    int? smartWear = null;
                     int healthLoss = 0;
 
                     foreach (var kvp in smartDataMap)
                     {
-                        if (kvp.Key.Contains(index, StringComparison.OrdinalIgnoreCase) || 
+                        if (kvp.Key.Contains(index, StringComparison.OrdinalIgnoreCase) ||
                             (!string.IsNullOrWhiteSpace(serial) && serial != "—" && kvp.Key.Contains(serial, StringComparison.OrdinalIgnoreCase)) ||
                             kvp.Key.Contains(model, StringComparison.OrdinalIgnoreCase))
                         {
-                            temp = kvp.Value.temp;
-                            poh = kvp.Value.poh;
-                            wear = kvp.Value.wear;
+                            smartTemp = kvp.Value.temp;
+                            smartPoh = kvp.Value.poh;
+                            smartWear = kvp.Value.wear;
                             healthLoss = kvp.Value.healthLoss;
                             break;
                         }
                     }
 
-                    // Calculate Honest Health Percentage
+                    // Resolve final Temperature & POH
+                    int? temp = (relTemp.HasValue && relTemp.Value > 0 && relTemp.Value < 120) ? (int)relTemp.Value : smartTemp;
+                    long? poh = (relPoh.HasValue && relPoh.Value > 0) ? (long)relPoh.Value : smartPoh;
+
+                    // Resolve honest Health Percentage
                     int healthPercent = 100;
-                    if (wear.HasValue)
+                    if (relWear.HasValue && relWear.Value <= 100)
                     {
-                        healthPercent = Math.Clamp(100 - wear.Value, 0, 100);
+                        healthPercent = Math.Clamp(100 - (int)relWear.Value, 0, 100);
+                    }
+                    else if (smartWear.HasValue && smartWear.Value <= 100)
+                    {
+                        healthPercent = Math.Clamp(100 - smartWear.Value.Value, 0, 100);
                     }
 
                     if (healthLoss > 0)
@@ -117,8 +144,8 @@ public sealed class DiskProbeService
                     string pohDisplay;
                     if (poh.HasValue && poh.Value > 0)
                     {
-                        int hours = poh.Value;
-                        int days = hours / 24;
+                        long hours = poh.Value;
+                        long days = hours / 24;
                         pohDisplay = days > 0
                             ? (isRussian ? $"{hours:N0} ч (~{days:N0} дн.)" : $"{hours:N0} h (~{days:N0} d)")
                             : (isRussian ? $"{hours:N0} ч" : $"{hours:N0} h");
@@ -131,6 +158,11 @@ public sealed class DiskProbeService
                     // Format Temperature
                     string tempDisplay = temp.HasValue ? $"{temp.Value} °C" : "—";
                     string tempColor = temp.HasValue ? (temp.Value > 55 ? "#FF1744" : temp.Value > 42 ? "#FFD600" : "#00E676") : "#78909C";
+
+                    // Format Read/Write Errors
+                    ulong readErr = relReadErr ?? 0;
+                    ulong writeErr = relWriteErr ?? 0;
+                    string errSummary = $"R: {readErr:N0} / W: {writeErr:N0}";
 
                     // Health status word
                     string statusWord = isRussian
@@ -153,7 +185,7 @@ public sealed class DiskProbeService
                         TemperatureColor = tempColor,
                         PowerOnHours = pohDisplay,
                         Firmware = firmware,
-                        ErrorSummary = $"R: 0 / W: 0",
+                        ErrorSummary = errSummary,
                         Volumes = vols
                     });
                 }
@@ -163,7 +195,6 @@ public sealed class DiskProbeService
                 warnings.Add(isRussian ? $"Ошибка сбора WMI: {ex.Message}" : $"WMI probe error: {ex.Message}");
             }
 
-            // Query TRIM status
             string trimText = QueryTrimStatus(isRussian);
 
             return new DiskSnapshot
@@ -224,6 +255,31 @@ public sealed class DiskProbeService
         return map;
     }
 
+    private static Dictionary<string, (uint? temp, ulong? poh, byte? wear, ulong? readErr, ulong? writeErr)> GetStorageReliabilityMap()
+    {
+        var map = new Dictionary<string, (uint? temp, ulong? poh, byte? wear, ulong? readErr, ulong? writeErr)>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var relSearcher = new ManagementObjectSearcher(@"root\microsoft\windows\storage", @"SELECT * FROM MSFT_StorageReliabilityCounter");
+            foreach (ManagementObject rel in relSearcher.Get())
+            {
+                var deviceId = rel["DeviceId"]?.ToString() ?? "";
+                uint? temp = rel["Temperature"] != null ? Convert.ToUInt32(rel["Temperature"]) : null;
+                ulong? poh = rel["PowerOnHours"] != null ? Convert.ToUInt64(rel["PowerOnHours"]) : null;
+                byte? wear = rel["Wear"] != null ? Convert.ToByte(rel["Wear"]) : null;
+                ulong? rErr = rel["ReadErrorsTotal"] != null ? Convert.ToUInt64(rel["ReadErrorsTotal"]) : null;
+                ulong? wErr = rel["WriteErrorsTotal"] != null ? Convert.ToUInt64(rel["WriteErrorsTotal"]) : null;
+
+                if (!string.IsNullOrWhiteSpace(deviceId))
+                {
+                    map[deviceId] = (temp, poh, wear, rErr, wErr);
+                }
+            }
+        }
+        catch { }
+        return map;
+    }
+
     private static Dictionary<string, (int? temp, int? poh, int? wear, int healthLoss)> GetSmartDataMap()
     {
         var map = new Dictionary<string, (int? temp, int? poh, int? wear, int healthLoss)>(StringComparer.OrdinalIgnoreCase);
@@ -249,38 +305,32 @@ public sealed class DiskProbeService
                     byte normValue = bytes[i + 3];
                     uint rawVal = BitConverter.ToUInt32(bytes, i + 5);
 
-                    // Attr 9: Power-On Hours
                     if (attrId == 9 && rawVal > 0)
                     {
                         poh = (int)rawVal;
                     }
 
-                    // Attr 194 or 190: Temperature
                     if ((attrId == 194 || attrId == 190) && rawVal > 0 && rawVal < 120)
                     {
                         temp = (int)(rawVal & 0xFF);
                         if (temp == 0 && normValue > 0 && normValue < 120) temp = normValue;
                     }
 
-                    // Attr 231, 233, 177, 169: SSD Life remaining
                     if (attrId == 231 || attrId == 233 || attrId == 177 || attrId == 169)
                     {
                         if (normValue > 0 && normValue <= 100) wear = 100 - normValue;
                     }
 
-                    // Attr 5: Reallocated Sectors Count
                     if (attrId == 5 && rawVal > 0)
                     {
                         healthLoss += Math.Min(50, (int)rawVal * 2);
                     }
 
-                    // Attr 197: Current Pending Sectors
                     if (attrId == 197 && rawVal > 0)
                     {
                         healthLoss += Math.Min(30, (int)rawVal * 5);
                     }
 
-                    // Attr 198: Uncorrectable Sectors
                     if (attrId == 198 && rawVal > 0)
                     {
                         healthLoss += Math.Min(30, (int)rawVal * 5);
