@@ -4,14 +4,12 @@ using System.Security.Principal;
 using System.Windows;
 using DiskWatch.Services;
 using DiskWatch.ViewModels;
-using Microsoft.Extensions.DependencyInjection;
 
 namespace DiskWatch;
 
 public partial class App : System.Windows.Application
 {
     private static bool _isExiting;
-    public static ServiceProvider Services { get; private set; } = null!;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -42,13 +40,19 @@ public partial class App : System.Windows.Application
 
         base.OnStartup(e);
 
-        var serviceCollection = new ServiceCollection();
-        ConfigureServices(serviceCollection);
-        Services = serviceCollection.BuildServiceProvider();
+        var settingsService = new SettingsService();
+        var probe = new DiskProbeService();
+        var viewModel = new MainViewModel(settingsService, probe);
 
-        var viewModel = Services.GetRequiredService<MainViewModel>();
-        var trayService = Services.GetRequiredService<TrayService>();
-        var mainWindow = Services.GetRequiredService<MainWindow>();
+        TrayService? trayService = null;
+        var mainWindow = new MainWindow(viewModel);
+
+        trayService = new TrayService(viewModel, () =>
+        {
+            mainWindow.Show();
+            mainWindow.WindowState = WindowState.Normal;
+            mainWindow.Activate();
+        }, ExitApp);
 
         mainWindow.Closing += (sender, args) =>
         {
@@ -89,14 +93,5 @@ public partial class App : System.Windows.Application
     {
         _isExiting = true;
         System.Windows.Application.Current.Shutdown();
-    }
-
-    private void ConfigureServices(IServiceCollection services)
-    {
-        services.AddSingleton<SettingsService>();
-        services.AddSingleton<DiskProbeService>();
-        services.AddSingleton<MainViewModel>();
-        services.AddSingleton<TrayService>();
-        services.AddSingleton<MainWindow>();
     }
 }
