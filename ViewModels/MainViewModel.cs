@@ -31,6 +31,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string _statusText = "";
     private string _trimText = "";
     private bool _showInTray;
+    private bool _autoStartWithWindows;
     private string _language;
     private bool _isLoading;
     private string _selectedTrayDiskSerial = "auto_min";
@@ -74,6 +75,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _settings = settingsService.Load();
         _language = _settings.Language;
         _showInTray = _settings.ShowInTray;
+        _autoStartWithWindows = _settings.AutoStartWithWindows;
         _selectedTrayDiskSerial = _settings.SelectedTrayDiskSerial ?? "auto_min";
         _trayMetricType = _settings.TrayMetricType ?? "health";
 
@@ -82,6 +84,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
         RunAsAdminCommand = new RelayCommand(RunAsAdminAsync);
         StatusText = _language.StartsWith("ru") ? "Готово к проверке." : "Ready to check.";
         RebuildMetricOptions();
+
+        // Sync Registry AutoStart state
+        SetRegistryAutoStart(_autoStartWithWindows);
 
         // Background Auto-Refresh Timer (every 60 seconds)
         _autoRefreshTimer = new DispatcherTimer
@@ -133,6 +138,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
             Save();
             OnChanged();
             TrayVisibilityChanged?.Invoke(this, value);
+        }
+    }
+
+    public bool AutoStartWithWindows
+    {
+        get => _autoStartWithWindows;
+        set
+        {
+            if (_autoStartWithWindows == value) return;
+            _autoStartWithWindows = value;
+            _settings.AutoStartWithWindows = value;
+            SetRegistryAutoStart(value);
+            Save();
+            OnChanged();
         }
     }
 
@@ -207,6 +226,30 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             IsLoading = false;
         }
+    }
+
+    private static void SetRegistryAutoStart(bool enable)
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true);
+            if (key != null)
+            {
+                var exePath = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName;
+                if (!string.IsNullOrEmpty(exePath))
+                {
+                    if (enable)
+                    {
+                        key.SetValue("DiskWatch", $"\"{exePath}\" --autostart");
+                    }
+                    else
+                    {
+                        key.DeleteValue("DiskWatch", false);
+                    }
+                }
+            }
+        }
+        catch { }
     }
 
     private Task RunAsAdminAsync()

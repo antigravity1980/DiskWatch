@@ -13,6 +13,8 @@ public partial class App : System.Windows.Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        bool startMinimized = e.Args.Any(a => string.Equals(a, "--autostart", StringComparison.OrdinalIgnoreCase) || string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase));
+
         // Enforce UAC Administrator Elevation on Startup
         if (!IsAdministrator())
         {
@@ -21,9 +23,11 @@ public partial class App : System.Windows.Application
                 var exePath = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName;
                 if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
                 {
+                    string args = startMinimized ? "--autostart" : "";
                     var psi = new ProcessStartInfo
                     {
                         FileName = exePath,
+                        Arguments = args,
                         UseShellExecute = true,
                         Verb = "runas"
                     };
@@ -69,8 +73,15 @@ public partial class App : System.Windows.Application
             trayService.SetVisible(showInTray);
         };
 
-        trayService.SetVisible(viewModel.ShowInTray);
-        mainWindow.Show();
+        if (startMinimized)
+        {
+            trayService.SetVisible(true);
+        }
+        else
+        {
+            trayService.SetVisible(viewModel.ShowInTray);
+            mainWindow.Show();
+        }
 
         _ = viewModel.RefreshAsync();
     }

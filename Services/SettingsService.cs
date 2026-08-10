@@ -9,6 +9,7 @@ public sealed class AppSettings
     public bool ShowInTray { get; set; } = true;
     public string SelectedTrayDiskSerial { get; set; } = "auto_min";
     public string TrayMetricType { get; set; } = "health"; // "health" or "temperature"
+    public bool AutoStartWithWindows { get; set; } = false;
 }
 
 public sealed class SettingsService

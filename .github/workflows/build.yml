@@ -27,7 +27,7 @@ jobs:
       - name: Build Project (Release)
         run: dotnet build DiskWatch.csproj -c Release --no-restore
 
-      - name: Publish Windows x64 (Full Distribution / Installer Package)
+      - name: Publish Windows x64 (Full Distribution / Installer Files)
         run: |
           dotnet publish DiskWatch.csproj -c Release -r win-x64 --self-contained false /p:PublishSingleFile=true /p:IncludeNativeLibrariesForSelfExtract=true -o publish/win-x64-installer
 
@@ -35,10 +35,17 @@ jobs:
         run: |
           dotnet publish DiskWatch.csproj -c Release -r win-x64 --self-contained true /p:PublishSingleFile=true /p:IncludeNativeLibrariesForSelfExtract=true -o publish/win-x64-portable
 
+      - name: Install Inno Setup
+        run: choco install innosetup -y
+
+      - name: Build Inno Setup Installer EXE
+        run: |
+          iscc installer/DiskWatchSetup.iss
+
       - name: Compress Build Artifacts
         shell: powershell
         run: |
-          Compress-Archive -Path publish/win-x64-installer/* -DestinationPath DiskWatch-Full-Installer-win-x64.zip
+          Compress-Archive -Path installer/Output/* -DestinationPath DiskWatch-Full-Installer-win-x64.zip
           Compress-Archive -Path publish/win-x64-portable/* -DestinationPath DiskWatch-Standalone-Portable-win-x64.zip
 
       - name: Upload Full Installer Build Artifact

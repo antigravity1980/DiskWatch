@@ -1,7 +1,7 @@
 <Window x:Class="DiskWatch.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="DiskWatch — Здоровье дисков" Height="800" Width="1200" MinHeight="640" MinWidth="900"
+        Title="DiskWatch — Здоровье дисков" Height="800" Width="1240" MinHeight="640" MinWidth="900"
         WindowStartupLocation="CenterScreen" Icon="Assets/app_icon.ico" Background="#0F141C">
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter"/>
@@ -202,6 +202,9 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <!-- AutoStart Toggle Checkbox -->
+                    <CheckBox Content="{Binding Strings.AutoStartWithWindows}" IsChecked="{Binding AutoStartWithWindows}" VerticalAlignment="Center" Margin="0,0,16,0"/>
+
                     <!-- Tray Toggle Checkbox -->
                     <CheckBox Content="{Binding Strings.ShowInTray}" IsChecked="{Binding ShowInTray}" VerticalAlignment="Center" Margin="0,0,16,0"/>
 
