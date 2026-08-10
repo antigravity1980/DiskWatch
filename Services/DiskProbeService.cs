@@ -529,7 +529,7 @@ public sealed class DiskProbeService
         }
         catch
         {
-            return (null, null, null, null);
+            return (null, null, null);
         }
     }
 
