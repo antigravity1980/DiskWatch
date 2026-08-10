@@ -134,7 +134,7 @@ public sealed class DiskProbeService
                         }
                     }
 
-                    // Native NVMe Win32 IOCTL Fallback for NVMe SSDs
+                    // Native NVMe Win32 IOCTL Reader for NVMe SSDs
                     int? nvmeTemp = null;
                     long? nvmePoh = null;
                     int? nvmeWear = null;
@@ -310,32 +310,39 @@ public sealed class DiskProbeService
 
                 if (success && bytesReturned >= 100)
                 {
-                    byte[] outBytes = new byte[outBufferSize];
-                    Marshal.Copy(outBuffer, outBytes, 0, outBufferSize);
+                    byte[] outBytes = new byte[bytesReturned];
+                    Marshal.Copy(outBuffer, outBytes, 0, (int)bytesReturned);
 
-                    byte[] nvmeLog = new byte[512];
-                    Array.Copy(outBytes, 40, nvmeLog, 0, 512);
+                    // Dynamically read ProtocolDataOffset from offset 24 in output descriptor
+                    uint offset = BitConverter.ToUInt32(outBytes, 24);
+                    if (offset == 0 || offset >= bytesReturned) offset = 40;
 
-                    ushort compTempK = BitConverter.ToUInt16(nvmeLog, 1);
-                    if (compTempK > 200 && compTempK < 400)
+                    if (offset + 512 <= bytesReturned)
                     {
-                        temp = compTempK - 273;
-                    }
+                        byte[] nvmeLog = new byte[512];
+                        Array.Copy(outBytes, (int)offset, nvmeLog, 0, 512);
 
-                    byte pctUsed = nvmeLog[5];
-                    if (pctUsed <= 100)
-                    {
-                        wear = pctUsed;
-                    }
+                        ushort compTempK = BitConverter.ToUInt16(nvmeLog, 1);
+                        if (compTempK > 200 && compTempK < 400)
+                        {
+                            temp = compTempK - 273;
+                        }
 
-                    ulong p = BitConverter.ToUInt64(nvmeLog, 128);
-                    if (p > 0 && p < 10000000)
-                    {
-                        poh = (long)p;
-                    }
+                        byte pctUsed = nvmeLog[5];
+                        if (pctUsed <= 100)
+                        {
+                            wear = pctUsed;
+                        }
 
-                    ulong err = BitConverter.ToUInt64(nvmeLog, 160);
-                    errors = err;
+                        ulong p = BitConverter.ToUInt64(nvmeLog, 128);
+                        if (p > 0 && p < 10000000)
+                        {
+                            poh = (long)p;
+                        }
+
+                        ulong err = BitConverter.ToUInt64(nvmeLog, 160);
+                        errors = err;
+                    }
                 }
 
                 Marshal.FreeHGlobal(inBuffer);
