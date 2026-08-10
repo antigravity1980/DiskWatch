@@ -1,49 +1,102 @@
+using System.Diagnostics;
+using System.IO;
+using System.Security.Principal;
 using System.Windows;
 using DiskWatch.Services;
 using DiskWatch.ViewModels;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace DiskWatch;
 
 public partial class App : System.Windows.Application
 {
-    private TrayService? _tray;
-    private MainWindow? _window;
-    private bool _isExiting;
+    private static bool _isExiting;
+    public static ServiceProvider Services { get; private set; } = null!;
 
-    protected override async void OnStartup(StartupEventArgs e)
+    protected override void OnStartup(StartupEventArgs e)
     {
+        // Enforce UAC Administrator Elevation on Startup
+        if (!IsAdministrator())
+        {
+            try
+            {
+                var exePath = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName;
+                if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = exePath,
+                        UseShellExecute = true,
+                        Verb = "runas"
+                    };
+                    Process.Start(psi);
+                }
+            }
+            catch
+            {
+                // User declined UAC elevation
+            }
+            Shutdown();
+            return;
+        }
+
         base.OnStartup(e);
-        var settings = new SettingsService();
-        var viewModel = new MainViewModel(settings, new DiskProbeService());
-        _window = new MainWindow(viewModel);
-        _tray = new TrayService(viewModel, ShowWindow, ExitApplication);
-        viewModel.TrayVisibilityChanged += (_, visible) => _tray.SetVisible(visible);
-        _window.Closing += (_, args) =>
+
+        var serviceCollection = new ServiceCollection();
+        ConfigureServices(serviceCollection);
+        Services = serviceCollection.BuildServiceProvider();
+
+        var viewModel = Services.GetRequiredService<MainViewModel>();
+        var trayService = Services.GetRequiredService<TrayService>();
+        var mainWindow = Services.GetRequiredService<MainWindow>();
+
+        mainWindow.Closing += (sender, args) =>
         {
             if (!_isExiting && viewModel.ShowInTray)
             {
                 args.Cancel = true;
-                _window.Hide();
+                mainWindow.Hide();
+                trayService.SetVisible(true);
             }
         };
-        _tray.SetVisible(viewModel.ShowInTray);
-        _window.Show();
-        await viewModel.RefreshAsync();
+
+        viewModel.TrayVisibilityChanged += (_, showInTray) =>
+        {
+            trayService.SetVisible(showInTray);
+        };
+
+        trayService.SetVisible(viewModel.ShowInTray);
+        mainWindow.Show();
+
+        _ = viewModel.RefreshAsync();
     }
 
-    private void ShowWindow()
+    private static bool IsAdministrator()
     {
-        if (_window is null) return;
-        _window.Show();
-        _window.WindowState = WindowState.Normal;
-        _window.Activate();
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var principal = new WindowsPrincipal(identity);
+            return principal.IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
-    private void ExitApplication()
+    public static void ExitApp()
     {
         _isExiting = true;
-        _tray?.Dispose();
-        Shutdown();
+        System.Windows.Application.Current.Shutdown();
+    }
+
+    private void ConfigureServices(IServiceCollection services)
+    {
+        services.AddSingleton<SettingsService>();
+        services.AddSingleton<DiskProbeService>();
+        services.AddSingleton<MainViewModel>();
+        services.AddSingleton<TrayService>();
+        services.AddSingleton<MainWindow>();
     }
 }
-

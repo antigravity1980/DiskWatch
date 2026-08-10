@@ -252,7 +252,8 @@ public sealed class DiskProbeService
         try
         {
             string drivePath = $@"\\.\PhysicalDrive{driveIndex}";
-            using var handle = CreateFile(
+            
+            var handle = CreateFile(
                 drivePath,
                 0x80000000 | 0x40000000, // GENERIC_READ | GENERIC_WRITE
                 0x00000001 | 0x00000002, // FILE_SHARE_READ | FILE_SHARE_WRITE
@@ -261,73 +262,87 @@ public sealed class DiskProbeService
                 0,
                 IntPtr.Zero);
 
-            if (handle.IsInvalid) return (null, null, null, null);
-
-            int querySize = 40;
-            IntPtr inBuffer = Marshal.AllocHGlobal(querySize);
-            Marshal.WriteInt32(inBuffer, 0, 49); // StorageDeviceProtocolSpecificProperty = 49
-            Marshal.WriteInt32(inBuffer, 4, 0);  // PropertyStandardQuery = 0
-
-            IntPtr protocolDataPtr = IntPtr.Add(inBuffer, 8);
-            Marshal.WriteInt32(protocolDataPtr, 0, 7);   // ProtocolTypeNvme = 7
-            Marshal.WriteInt32(protocolDataPtr, 4, 1);   // NVMeDataTypeLogPage = 1
-            Marshal.WriteInt32(protocolDataPtr, 8, 2);   // LogPage 0x02 (SMART / Health Information)
-            Marshal.WriteInt32(protocolDataPtr, 12, 0);  // SubValue = 0
-            Marshal.WriteInt32(protocolDataPtr, 16, 40); // Offset = 40
-            Marshal.WriteInt32(protocolDataPtr, 20, 512);// Length = 512
-
-            int outBufferSize = 40 + 512;
-            IntPtr outBuffer = Marshal.AllocHGlobal(outBufferSize);
-
-            bool success = DeviceIoControl(
-                handle,
-                0x002D1400, // IOCTL_STORAGE_QUERY_PROPERTY
-                inBuffer,
-                (uint)querySize,
-                outBuffer,
-                (uint)outBufferSize,
-                out uint bytesReturned,
-                IntPtr.Zero);
-
-            int? temp = null;
-            long? poh = null;
-            int? wear = null;
-            ulong? errors = null;
-
-            if (success && bytesReturned >= 100)
+            if (handle.IsInvalid)
             {
-                byte[] outBytes = new byte[outBufferSize];
-                Marshal.Copy(outBuffer, outBytes, 0, outBufferSize);
-
-                byte[] nvmeLog = new byte[512];
-                Array.Copy(outBytes, 40, nvmeLog, 0, 512);
-
-                ushort compTempK = BitConverter.ToUInt16(nvmeLog, 1);
-                if (compTempK > 200 && compTempK < 400)
-                {
-                    temp = compTempK - 273;
-                }
-
-                byte pctUsed = nvmeLog[5];
-                if (pctUsed <= 100)
-                {
-                    wear = pctUsed;
-                }
-
-                ulong p = BitConverter.ToUInt64(nvmeLog, 128);
-                if (p > 0 && p < 10000000)
-                {
-                    poh = (long)p;
-                }
-
-                ulong err = BitConverter.ToUInt64(nvmeLog, 160);
-                errors = err;
+                handle = CreateFile(
+                    drivePath,
+                    0x80000000, // GENERIC_READ only
+                    0x00000001 | 0x00000002, // FILE_SHARE_READ | FILE_SHARE_WRITE
+                    IntPtr.Zero,
+                    3, // OPEN_EXISTING
+                    0,
+                    IntPtr.Zero);
             }
 
-            Marshal.FreeHGlobal(inBuffer);
-            Marshal.FreeHGlobal(outBuffer);
+            if (handle.IsInvalid) return (null, null, null, null);
+            using (handle)
+            {
+                int querySize = 40;
+                IntPtr inBuffer = Marshal.AllocHGlobal(querySize);
+                Marshal.WriteInt32(inBuffer, 0, 49); // StorageDeviceProtocolSpecificProperty = 49
+                Marshal.WriteInt32(inBuffer, 4, 0);  // PropertyStandardQuery = 0
 
-            return (temp, poh, wear, errors);
+                IntPtr protocolDataPtr = IntPtr.Add(inBuffer, 8);
+                Marshal.WriteInt32(protocolDataPtr, 0, 7);   // ProtocolTypeNvme = 7
+                Marshal.WriteInt32(protocolDataPtr, 4, 1);   // NVMeDataTypeLogPage = 1
+                Marshal.WriteInt32(protocolDataPtr, 8, 2);   // LogPage 0x02 (SMART / Health Information)
+                Marshal.WriteInt32(protocolDataPtr, 12, 0);  // SubValue = 0
+                Marshal.WriteInt32(protocolDataPtr, 16, 40); // Offset = 40
+                Marshal.WriteInt32(protocolDataPtr, 20, 512);// Length = 512
+
+                int outBufferSize = 40 + 512;
+                IntPtr outBuffer = Marshal.AllocHGlobal(outBufferSize);
+
+                bool success = DeviceIoControl(
+                    handle,
+                    0x002D1400, // IOCTL_STORAGE_QUERY_PROPERTY
+                    inBuffer,
+                    (uint)querySize,
+                    outBuffer,
+                    (uint)outBufferSize,
+                    out uint bytesReturned,
+                    IntPtr.Zero);
+
+                int? temp = null;
+                long? poh = null;
+                int? wear = null;
+                ulong? errors = null;
+
+                if (success && bytesReturned >= 100)
+                {
+                    byte[] outBytes = new byte[outBufferSize];
+                    Marshal.Copy(outBuffer, outBytes, 0, outBufferSize);
+
+                    byte[] nvmeLog = new byte[512];
+                    Array.Copy(outBytes, 40, nvmeLog, 0, 512);
+
+                    ushort compTempK = BitConverter.ToUInt16(nvmeLog, 1);
+                    if (compTempK > 200 && compTempK < 400)
+                    {
+                        temp = compTempK - 273;
+                    }
+
+                    byte pctUsed = nvmeLog[5];
+                    if (pctUsed <= 100)
+                    {
+                        wear = pctUsed;
+                    }
+
+                    ulong p = BitConverter.ToUInt64(nvmeLog, 128);
+                    if (p > 0 && p < 10000000)
+                    {
+                        poh = (long)p;
+                    }
+
+                    ulong err = BitConverter.ToUInt64(nvmeLog, 160);
+                    errors = err;
+                }
+
+                Marshal.FreeHGlobal(inBuffer);
+                Marshal.FreeHGlobal(outBuffer);
+
+                return (temp, poh, wear, errors);
+            }
         }
         catch
         {
