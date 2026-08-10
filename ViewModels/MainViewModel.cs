@@ -1,6 +1,10 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
 using System.Runtime.CompilerServices;
+using System.Security.Principal;
+using System.Windows;
 using System.Windows.Threading;
 using DiskWatch.Models;
 using DiskWatch.Services;
@@ -43,6 +47,26 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public ObservableCollection<TrayMetricOption> TrayMetricOptions { get; } = [];
     public Strings Strings { get; } = new();
     public RelayCommand RefreshCommand { get; }
+    public RelayCommand RunAsAdminCommand { get; }
+
+    public bool IsAdmin
+    {
+        get
+        {
+            try
+            {
+                using var identity = WindowsIdentity.GetCurrent();
+                var principal = new WindowsPrincipal(identity);
+                return principal.IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+    }
+
+    public bool IsNotAdmin => !IsAdmin;
 
     public MainViewModel(SettingsService settingsService, DiskProbeService probe)
     {
@@ -56,10 +80,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
         Strings.SetLanguage(_language);
         RefreshCommand = new RelayCommand(RefreshAsync, () => !IsLoading);
+        RunAsAdminCommand = new RelayCommand(RunAsAdmin);
         StatusText = _language.StartsWith("ru") ? "Готово к проверке." : "Ready to check.";
         RebuildMetricOptions();
 
-        // Background Auto-Refresh Timer (every 60 seconds for real-time monitoring)
+        // Background Auto-Refresh Timer (every 60 seconds)
         _autoRefreshTimer = new DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(60)
@@ -121,7 +146,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _selectedTrayDiskSerial = value;
             _settings.SelectedTrayDiskSerial = value;
             Save();
-            OnChanged();
+            OnChanged(nameof(SelectedTrayDiskSerial));
             DisksUpdated?.Invoke(this, Disks.ToList());
         }
     }
@@ -135,7 +160,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             _trayMetricType = value;
             _settings.TrayMetricType = value;
             Save();
-            OnChanged();
+            OnChanged(nameof(TrayMetricType));
             DisksUpdated?.Invoke(this, Disks.ToList());
         }
     }
@@ -158,9 +183,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
             RebuildTrayOptions();
             TrimText = snapshot.TrimStatus;
 
-            StatusText = snapshot.Disks.Count > 0
-                ? (isRu ? $"Найдено дисков: {snapshot.Disks.Count}." : $"Disks found: {snapshot.Disks.Count}.")
-                : (isRu ? "Диски не обнаружены." : "No disks detected.");
+            if (!IsAdmin)
+            {
+                StatusText = isRu
+                    ? "⚠️ Внимание: Программа запущена без прав Администратора. Нажмите «Запустить от имени Администратора» выше."
+                    : "⚠️ Warning: App running without Administrator rights. Click 'Run as Administrator' above.";
+            }
+            else
+            {
+                StatusText = snapshot.Disks.Count > 0
+                    ? (isRu ? $"Найдено дисков: {snapshot.Disks.Count}." : $"Disks found: {snapshot.Disks.Count}.")
+                    : (isRu ? "Диски не обнаружены." : "No disks detected.");
+            }
 
             if (snapshot.Warnings.Count > 0) StatusText += " " + snapshot.Warnings[0];
 
@@ -173,6 +207,29 @@ public sealed class MainViewModel : INotifyPropertyChanged
         finally
         {
             IsLoading = false;
+        }
+    }
+
+    private void RunAsAdmin()
+    {
+        try
+        {
+            var exePath = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName;
+            if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = exePath,
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+                Process.Start(psi);
+                Application.Current.Shutdown();
+            }
+        }
+        catch
+        {
+            // User canceled UAC prompt
         }
     }
 
