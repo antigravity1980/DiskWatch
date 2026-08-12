@@ -198,11 +198,41 @@ public sealed class DiskProbeService
                         }
                     }
 
+                    // Fallback reliability match by SerialNumber for NVMe/USB adapters
+                    if (relReadErr == null && !string.IsNullOrWhiteSpace(serial) && serial != "—")
+                    {
+                        try
+                        {
+                            var searcher = new System.Management.ManagementObjectSearcher($"SELECT PNPDeviceID FROM Win32_DiskDrive WHERE SerialNumber = '{serial.Replace("\\", "\\\\")}'");
+                            foreach (System.Management.ManagementObject obj in searcher.Get())
+                            {
+                                var pnp = obj["PNPDeviceID"]?.ToString();
+                                if (!string.IsNullOrEmpty(pnp))
+                                {
+                                    var match = reliabilityMap.FirstOrDefault(kvp => kvp.Key.IndexOf(pnp, StringComparison.OrdinalIgnoreCase) >= 0 || pnp.IndexOf(kvp.Key, StringComparison.OrdinalIgnoreCase) >= 0);
+                                    if (match.Key != null)
+                                    {
+                                        var rel = match.Value;
+                                        relTemp = rel.temp;
+                                        relPoh = rel.poh;
+                                        relWear = rel.wear;
+                                        relReadErr = rel.readErr;
+                                        relWriteErr = rel.writeErr;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+
                     // Strict PNPDeviceID Matching for ATA SMART Data
                     int? smartTemp = null;
                     int? smartPoh = null;
                     int? smartWear = null;
                     int healthLoss = 0;
+                    ulong? smartReadErr = null;
+                    ulong? smartWriteErr = null;
 
                     foreach (var kvp in smartDataMap)
                     {
@@ -214,6 +244,8 @@ public sealed class DiskProbeService
                             smartPoh = kvp.Value.poh;
                             smartWear = kvp.Value.wear;
                             healthLoss = kvp.Value.healthLoss;
+                            smartReadErr = kvp.Value.readErr;
+                            smartWriteErr = kvp.Value.writeErr;
                             break;
                         }
                     }
@@ -270,8 +302,8 @@ public sealed class DiskProbeService
                     string tempColor = temp.HasValue ? (temp.Value > 55 ? "#FF1744" : temp.Value > 42 ? "#FFD600" : "#00E676") : "#78909C";
 
                     // Format Read/Write Errors
-                    ulong readErr = relReadErr ?? 0;
-                    ulong writeErr = relWriteErr ?? hwResult.errors ?? 0;
+                    ulong readErr = relReadErr ?? smartReadErr ?? hwResult.errors ?? 0;
+                    ulong writeErr = relWriteErr ?? smartWriteErr ?? hwResult.errors ?? 0;
                     string errSummary = $"R: {readErr:N0} / W: {writeErr:N0}";
 
                     // Health status word
@@ -796,9 +828,9 @@ public sealed class DiskProbeService
         return map;
     }
 
-    private static Dictionary<string, (int? temp, int? poh, int? wear, int healthLoss)> GetSmartDataMap()
+    private static Dictionary<string, (int? temp, int? poh, int? wear, int healthLoss, ulong? readErr, ulong? writeErr)> GetSmartDataMap()
     {
-        var map = new Dictionary<string, (int? temp, int? poh, int? wear, int healthLoss)>(StringComparer.OrdinalIgnoreCase);
+        var map = new Dictionary<string, (int? temp, int? poh, int? wear, int healthLoss, ulong? readErr, ulong? writeErr)>(StringComparer.OrdinalIgnoreCase);
         try
         {
             using var smartSearcher = new ManagementObjectSearcher(@"root\wmi", @"SELECT * FROM MSStorageDriver_FailurePredictData");
@@ -812,6 +844,8 @@ public sealed class DiskProbeService
                 int? poh = null;
                 int? wear = null;
                 int healthLoss = 0;
+                ulong? readErr = null;
+                ulong? writeErr = null;
 
                 for (int i = 2; i <= 350; i += 12)
                 {
@@ -851,9 +885,19 @@ public sealed class DiskProbeService
                     {
                         healthLoss += Math.Min(30, (int)rawVal * 5);
                     }
+
+                    if (attrId == 1 && rawVal > 0)
+                    {
+                        readErr = rawVal;
+                    }
+
+                    if (attrId == 5 && rawVal > 0)
+                    {
+                        writeErr = writeErr.HasValue ? writeErr.Value + rawVal : rawVal;
+                    }
                 }
 
-                map[instanceName] = (temp, poh, wear, healthLoss);
+                map[instanceName] = (temp, poh, wear, healthLoss, readErr, writeErr);
             }
         }
         catch { }
