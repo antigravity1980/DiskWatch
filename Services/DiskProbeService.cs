@@ -1,8 +1,11 @@
+#nullable enable
 using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Win32.SafeHandles;
 using DiskWatch.Models;
 
@@ -15,6 +18,15 @@ public sealed class DiskProbeService
     private const uint IOCTL_STORAGE_PROTOCOL_COMMAND = 0x002D1480;
     private const uint IOCTL_ATA_PASS_THROUGH_DIRECT = 0x04D028;
     private const uint IOCTL_SCSI_PASS_THROUGH_DIRECT = 0x04D014;
+
+    private readonly PowerShellRunner _powerShell;
+
+    public DiskProbeService() : this(new PowerShellRunner()) { }
+
+    public DiskProbeService(PowerShellRunner powerShell)
+    {
+        _powerShell = powerShell;
+    }
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
     private static extern SafeFileHandle CreateFile(
@@ -112,12 +124,32 @@ public sealed class DiskProbeService
         {
             var diskList = new List<DiskInfo>();
             var warnings = new List<string>();
+            var logPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "reliability_debug.log");
+
+            // 0. PRIMARY SSD/HDD source: Get-PhysicalDisk + Get-StorageReliabilityCounter
+            //   (gives Temperature, Wear, ReadErrorsTotal, WriteErrorsTotal, PowerOnHours
+            //    reliably for NVMe/SATA/USB SSD -- the 3 SSD metrics that previously defaulted to '—')
+            var physicalDiskMap = GetPhysicalDiskMapAsync(cancellationToken).GetAwaiter().GetResult();
 
             // 1. Map Logical Volumes (C:, D:) to Physical Disks
             var volumeMap = GetLogicalVolumeMap();
 
             // 2. Fetch StorageReliabilityCounters (Admin WMI MSFT_StorageReliabilityCounter)
             var reliabilityMap = GetStorageReliabilityMap();
+
+            // TEMP DEBUG DUMP
+            try
+            {
+                var sb = new System.Text.StringBuilder();
+                sb.AppendLine($"=== RELIABILITY MAP DUMP {DateTime.Now:O} ===");
+                sb.AppendLine($"Entries: {reliabilityMap.Count}");
+                foreach (var kvp in reliabilityMap)
+                {
+                    sb.AppendLine($"Key={kvp.Key} | temp={kvp.Value.temp} | poh={kvp.Value.poh} | wear={kvp.Value.wear} | readErr={kvp.Value.readErr} | writeErr={kvp.Value.writeErr}");
+                }
+                System.IO.File.WriteAllText(logPath, sb.ToString());
+            }
+            catch { }
 
             // 3. Fetch ATA SMART Data (Admin WMI MSStorageDriver_FailurePredictData)
             var smartDataMap = GetSmartDataMap();
@@ -155,17 +187,25 @@ public sealed class DiskProbeService
                         firmware = hwResult.firmware;
                     }
 
-                    // Accurate NVMe / SSD / HDD Type Detection
-                    bool isNvme = model.Contains("NVME", StringComparison.OrdinalIgnoreCase) ||
-                                  pnpId.Contains("NVME", StringComparison.OrdinalIgnoreCase) ||
-                                  interfaceType.Contains("NVME", StringComparison.OrdinalIgnoreCase) ||
-                                  hwResult.isNvme;
+                    // Primary source record from Get-PhysicalDisk (matched by index or serial)
+                    PhysicalDiskRecord? phys = null;
+                    if (physicalDiskMap.TryGetValue(index, out var byIdx)) phys = byIdx;
+                    else if (!string.IsNullOrWhiteSpace(serial) && serial != "—" && physicalDiskMap.TryGetValue(serial, out var bySer)) phys = bySer;
 
-                    bool isUsb = interfaceType.Contains("USB", StringComparison.OrdinalIgnoreCase) ||
+                    // Accurate NVMe / SSD / HDD Type Detection (Storage API BusType/MediaType first)
+                    bool isNvme = phys?.BusType == 15 ||
+                                  hwResult.isNvme ||
+                                  model.Contains("NVME", StringComparison.OrdinalIgnoreCase) ||
+                                  pnpId.Contains("NVME", StringComparison.OrdinalIgnoreCase) ||
+                                  interfaceType.Contains("NVME", StringComparison.OrdinalIgnoreCase);
+
+                    bool isUsb = phys?.BusType == 7 ||
+                                 interfaceType.Contains("USB", StringComparison.OrdinalIgnoreCase) ||
                                  pnpId.Contains("USBSTOR", StringComparison.OrdinalIgnoreCase) ||
                                  model.Contains("USB", StringComparison.OrdinalIgnoreCase);
 
                     bool isSsd = isNvme ||
+                                 phys?.MediaType == 4 ||
                                  mediaTypeRaw.Contains("SSD", StringComparison.OrdinalIgnoreCase) ||
                                  model.Contains("SSD", StringComparison.OrdinalIgnoreCase);
 
@@ -187,7 +227,10 @@ public sealed class DiskProbeService
 
                     foreach (var kvp in reliabilityMap)
                     {
-                        if (kvp.Key == index || (!string.IsNullOrWhiteSpace(pnpId) && kvp.Key.StartsWith(pnpId, StringComparison.OrdinalIgnoreCase)))
+                        if (kvp.Key.Equals(index, StringComparison.OrdinalIgnoreCase) ||
+                            (int.TryParse(kvp.Key, out var relIdx) && int.TryParse(index, out var drvIdx) && relIdx == drvIdx) ||
+                            (!string.IsNullOrWhiteSpace(pnpId) && pnpId.IndexOf(kvp.Key, StringComparison.OrdinalIgnoreCase) >= 0) ||
+                            (!string.IsNullOrWhiteSpace(serial) && kvp.Key.IndexOf(serial, StringComparison.OrdinalIgnoreCase) >= 0))
                         {
                             relTemp = kvp.Value.temp;
                             relPoh = kvp.Value.poh;
@@ -226,6 +269,16 @@ public sealed class DiskProbeService
                         catch { }
                     }
 
+                    // TEMP DEBUG PER-DRIVE MAP
+                    try
+                    {
+                        var sb2 = new System.Text.StringBuilder();
+                        sb2.AppendLine($"DRIVE {index} | Model={model} | Serial={serial} | PNP={pnpId}");
+                        sb2.AppendLine($"  ReliabilityMatched: temp={relTemp} poh={relPoh} wear={relWear} readErr={relReadErr} writeErr={relWriteErr}");
+                        System.IO.File.AppendAllText(logPath, sb2.ToString());
+                    }
+                    catch { }
+
                     // Strict PNPDeviceID Matching for ATA SMART Data
                     int? smartTemp = null;
                     int? smartPoh = null;
@@ -250,28 +303,35 @@ public sealed class DiskProbeService
                         }
                     }
 
-                    // Resolve final Temperature & POH from 6 Pass-Through Engines
-                    int? temp = hwResult.temp ?? ((relTemp.HasValue && relTemp.Value > 0 && relTemp.Value < 120) ? (int)relTemp.Value : smartTemp);
-                    long? poh = hwResult.poh ?? ((relPoh.HasValue && relPoh.Value > 0) ? (long)relPoh.Value : smartPoh);
+                    // Resolve final Temperature & POH: pass-through -> Get-PhysicalDisk -> reliability counters -> SMART
+                    int? temp = hwResult.temp
+                        ?? (phys?.Temperature is uint pt && pt > 0 && pt < 120 ? (int?)pt : null)
+                        ?? ((relTemp.HasValue && relTemp.Value > 0 && relTemp.Value < 120) ? (int)relTemp.Value : smartTemp);
+                    long? poh = hwResult.poh
+                        ?? (phys?.PowerOnHours is ulong pp && pp > 0 ? (long?)pp : null)
+                        ?? ((relPoh.HasValue && relPoh.Value > 0) ? (long)relPoh.Value : smartPoh);
 
                     // Resolve honest Health Percentage
                     int healthPercent = 100;
-                    if (hwResult.wear.HasValue && hwResult.wear.Value <= 100)
+                    int? wearPct = hwResult.wear
+                        ?? (phys?.Wear is byte pw && pw <= 100 ? (int?)pw : null)
+                        ?? (relWear.HasValue && relWear.Value <= 100 ? (int?)relWear.Value : null)
+                        ?? (smartWear.HasValue && smartWear.Value <= 100 ? (int?)smartWear.Value : null);
+                    if (wearPct.HasValue)
                     {
-                        healthPercent = Math.Clamp(100 - hwResult.wear.Value, 0, 100);
-                    }
-                    else if (relWear.HasValue && relWear.Value <= 100)
-                    {
-                        healthPercent = Math.Clamp(100 - (int)relWear.Value, 0, 100);
-                    }
-                    else if (smartWear.HasValue && smartWear.Value <= 100)
-                    {
-                        healthPercent = Math.Clamp(100 - smartWear.Value, 0, 100);
+                        healthPercent = Math.Clamp(100 - wearPct.Value, 0, 100);
                     }
 
                     if (healthLoss > 0)
                     {
                         healthPercent = Math.Max(0, healthPercent - healthLoss);
+                    }
+
+                    // Storage API health status caps the percentage (0=Healthy, 1=Warning, 2=Unhealthy)
+                    if (phys != null)
+                    {
+                        if (phys.HealthStatus == 2 || phys.HealthStatus == 5) healthPercent = Math.Min(healthPercent, 30);
+                        else if (phys.HealthStatus == 1) healthPercent = Math.Min(healthPercent, 70);
                     }
 
                     if (string.Equals(status, "Degraded", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "Pred Fail", StringComparison.OrdinalIgnoreCase))
@@ -302,8 +362,8 @@ public sealed class DiskProbeService
                     string tempColor = temp.HasValue ? (temp.Value > 55 ? "#FF1744" : temp.Value > 42 ? "#FFD600" : "#00E676") : "#78909C";
 
                     // Format Read/Write Errors
-                    ulong readErr = relReadErr ?? smartReadErr ?? hwResult.errors ?? 0;
-                    ulong writeErr = relWriteErr ?? smartWriteErr ?? hwResult.errors ?? 0;
+                    ulong readErr = phys?.ReadErrorsTotal ?? relReadErr ?? smartReadErr ?? hwResult.errors ?? 0;
+                    ulong writeErr = phys?.WriteErrorsTotal ?? relWriteErr ?? smartWriteErr ?? hwResult.errors ?? 0;
                     string errSummary = $"R: {readErr:N0} / W: {writeErr:N0}";
 
                     // Health status word
@@ -806,22 +866,55 @@ public sealed class DiskProbeService
     private static Dictionary<string, (uint? temp, ulong? poh, byte? wear, ulong? readErr, ulong? writeErr)> GetStorageReliabilityMap()
     {
         var map = new Dictionary<string, (uint? temp, ulong? poh, byte? wear, ulong? readErr, ulong? writeErr)>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> physSerialMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            using var relSearcher = new ManagementObjectSearcher(@"root\microsoft\windows\storage", @"SELECT * FROM MSFT_StorageReliabilityCounter");
-            foreach (ManagementObject rel in relSearcher.Get())
+            try
             {
-                var deviceId = rel["DeviceId"]?.ToString() ?? "";
-                uint? temp = rel["Temperature"] != null ? Convert.ToUInt32(rel["Temperature"]) : null;
-                ulong? poh = rel["PowerOnHours"] != null ? Convert.ToUInt64(rel["PowerOnHours"]) : null;
-                byte? wear = rel["Wear"] != null ? Convert.ToByte(rel["Wear"]) : null;
-                ulong? rErr = rel["ReadErrorsTotal"] != null ? Convert.ToUInt64(rel["ReadErrorsTotal"]) : null;
-                ulong? wErr = rel["WriteErrorsTotal"] != null ? Convert.ToUInt64(rel["WriteErrorsTotal"]) : null;
-
-                if (!string.IsNullOrWhiteSpace(deviceId))
+                using var physSearcher = new ManagementObjectSearcher(@"root\microsoft\windows\storage", @"SELECT DeviceId, SerialNumber FROM MSFT_PhysicalDisk");
+                foreach (ManagementObject pd in physSearcher.Get())
                 {
-                    map[deviceId] = (temp, poh, wear, rErr, wErr);
+                    var pid = (pd["DeviceId"]?.ToString() ?? "").Trim();
+                    var serial = (pd["SerialNumber"]?.ToString() ?? "").Trim();
+                    if (!string.IsNullOrWhiteSpace(pid) && !string.IsNullOrWhiteSpace(serial))
+                    {
+                        physSerialMap[pid] = serial;
+                    }
                 }
+            }
+            catch (Exception ex)
+            {
+                try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "reliability_debug.log"), $"PHYSICALDISK ERROR: {ex.Message}{Environment.NewLine}"); } catch {}
+            }
+            try
+            {
+                using var relSearcher = new ManagementObjectSearcher(@"root\microsoft\windows\storage", @"SELECT * FROM MSFT_StorageReliabilityCounter");
+                var count = 0;
+                foreach (ManagementObject rel in relSearcher.Get())
+                {
+                    count++;
+                    var deviceId = (rel["DeviceId"]?.ToString() ?? "").Trim();
+                    uint? temp = rel["Temperature"] != null ? Convert.ToUInt32(rel["Temperature"]) : null;
+                    ulong? poh = rel["PowerOnHours"] != null ? Convert.ToUInt64(rel["PowerOnHours"]) : null;
+                    byte? wear = rel["Wear"] != null ? Convert.ToByte(rel["Wear"]) : null;
+                    ulong? rErr = rel["ReadErrorsTotal"] != null ? Convert.ToUInt64(rel["ReadErrorsTotal"]) : null;
+                    ulong? wErr = rel["WriteErrorsTotal"] != null ? Convert.ToUInt64(rel["WriteErrorsTotal"]) : null;
+
+                    if (!string.IsNullOrWhiteSpace(deviceId))
+                    {
+                        var entry = (temp, poh, wear, rErr, wErr);
+                        map[deviceId] = entry;
+                        if (physSerialMap.TryGetValue(deviceId, out var serial) && !string.IsNullOrWhiteSpace(serial))
+                        {
+                            map[serial] = entry;
+                        }
+                    }
+                }
+                try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "reliability_debug.log"), $"RELIABILITY COUNTERS FOUND: {count}{Environment.NewLine}"); } catch {}
+            }
+            catch (Exception ex)
+            {
+                try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "reliability_debug.log"), $"RELIABILITY QUERY ERROR: {ex.Message}{Environment.NewLine}"); } catch {}
             }
         }
         catch { }
@@ -944,5 +1037,219 @@ public sealed class DiskProbeService
         if (bytes <= 0) return "—";
         if (bytes >= 1_000_000_000_000) return $"{bytes / 1_000_000_000_000:0.00} TB";
         return $"{bytes / 1_000_000_000:0.0} GB";
+    }
+
+    // ---- Primary SSD/HDD source: Get-PhysicalDisk + Get-StorageReliabilityCounter ----
+    // Replaces reliance on Win32_DiskDrive + raw IOCTL pass-through as the *primary* path.
+    // Windows Storage Management API reliably gives: Temperature, Wear, ReadErrorsTotal,
+    // WriteErrorsTotal, PowerOnHours -- exactly the three SSD metrics that were missing.
+    // Works for NVMe, SATA SSD, USB SSD and HDD alike, without admin pass-through IOCTLs.
+
+    public sealed class PhysicalDiskRecord
+    {
+        [JsonPropertyName("DeviceId")]
+        public string? DeviceId { get; set; }
+
+        [JsonPropertyName("FriendlyName")]
+        public string? FriendlyName { get; set; }
+
+        [JsonPropertyName("SerialNumber")]
+        public string? SerialNumber { get; set; }
+
+        [JsonPropertyName("MediaType")]
+        public int MediaType { get; set; } // 3=HDD, 4=SSD, 5=SCM, 0/1=Unspecified/Hybrid
+
+        [JsonPropertyName("BusType")]
+        public int BusType { get; set; } // 0=Unknown,1=SCSI,2=ATAPI,3=ATA,4=1394,5=SSA,6=Fibre,7=USB,8=RAID,9=iSCSI,10=SAS,11=SA,12=SD,15=NVMe,17=MMC,18=Virtual,21=FileBackedVirtual
+
+        [JsonPropertyName("HealthStatus")]
+        public int HealthStatus { get; set; } // 0=Healthy,1=Warning,2=Unhealthy,3=Unknown,5=Failed
+
+        [JsonPropertyName("OperationalStatus")]
+        public int OperationalStatus { get; set; }
+
+        [JsonPropertyName("Size")]
+        public ulong Size { get; set; }
+
+        [JsonPropertyName("SpindleSpeed")]
+        public uint SpindleSpeed { get; set; }
+
+        // Reliability counters joined in (mapped by DeviceId)
+        [JsonPropertyName("__Temperature")]
+        public uint? Temperature { get; set; }
+
+        [JsonPropertyName("__Wear")]
+        public byte? Wear { get; set; }
+
+        [JsonPropertyName("__PowerOnHours")]
+        public ulong? PowerOnHours { get; set; }
+
+        [JsonPropertyName("__ReadErrorsTotal")]
+        public ulong? ReadErrorsTotal { get; set; }
+
+        [JsonPropertyName("__WriteErrorsTotal")]
+        public ulong? WriteErrorsTotal { get; set; }
+
+        [JsonPropertyName("__StartStopCycleCount")]
+        public uint? StartStopCycleCount { get; set; }
+
+        [JsonPropertyName("__LoadUnloadCycleCount")]
+        public uint? LoadUnloadCycleCount { get; set; }
+    }
+
+    private async Task<Dictionary<string, PhysicalDiskRecord>> GetPhysicalDiskMapAsync(CancellationToken ct)
+    {
+        var map = new Dictionary<string, PhysicalDiskRecord>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            // 1) Get-PhysicalDisk -> PhysicalDiskRecord[] as JSON
+            var psScript = @"$ErrorActionPreference='SilentlyContinue';
+$disks = Get-PhysicalDisk | ForEach-Object {
+    [PSCustomObject]@{
+        DeviceId        = [string]$_.DeviceId
+        FriendlyName    = [string]$_.FriendlyName
+        SerialNumber    = [string]$_.SerialNumber
+        MediaType       = [int]$_.MediaType
+        BusType         = [int]$_.BusType
+        HealthStatus    = [int]$_.HealthStatus
+        OperationalStatus = [int]($_.OperationalStatus | Select-Object -First 1)
+        Size            = [uint64]$_.Size
+        SpindleSpeed    = [uint32]$_.SpindleSpeed
+    }
+}
+$disks | ConvertTo-Json -Compress -Depth 3";
+
+            try
+            {
+                var json = await _powerShell.RunAsync(psScript, ct);
+                if (!string.IsNullOrWhiteSpace(json.Output) && json.ExitCode == 0)
+                {
+                    ParsePhysicalDisksJson(json.Output, map);
+                }
+            }
+            catch (Exception ex)
+            {
+                try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "reliability_debug.log"),
+                    $"Get-PhysicalDisk FAILED: {ex.Message}{Environment.NewLine}"); } catch { }
+            }
+
+            // 2) Get-StorageReliabilityCounter, join into records by DeviceId
+            var relScript = @"$ErrorActionPreference='SilentlyContinue';
+$rels = Get-StorageReliabilityCounter | ForEach-Object {
+    [PSCustomObject]@{
+        DeviceId             = [string]$_.DeviceId
+        Temperature           = [long]$_.Temperature
+        Wear                  = [long]$_.Wear
+        PowerOnHours          = [long]$_.PowerOnHours
+        ReadErrorsTotal       = [long]$_.ReadErrorsTotal
+        WriteErrorsTotal      = [long]$_.WriteErrorsTotal
+        StartStopCycleCount   = [long]$_.StartStopCycleCount
+        LoadUnloadCycleCount  = [long]$_.LoadUnloadCycleCount
+    }
+}
+$rels | ConvertTo-Json -Compress -Depth 3";
+
+            try
+            {
+                var relJson = await _powerShell.RunAsync(relScript, ct);
+                if (!string.IsNullOrWhiteSpace(relJson.Output) && relJson.ExitCode == 0)
+                {
+                    ApplyReliabilityJson(relJson.Output, map);
+                }
+            }
+            catch (Exception ex)
+            {
+                try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "reliability_debug.log"),
+                    $"Get-StorageReliabilityCounter FAILED: {ex.Message}{Environment.NewLine}"); } catch { }
+            }
+        }
+        catch { }
+        return map;
+    }
+
+    private static void ParsePhysicalDisksJson(string json, Dictionary<string, PhysicalDiskRecord> map)
+    {
+        try
+        {
+            var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+            List<PhysicalDiskRecord>? disks;
+            var trimmed = json.Trim();
+            if (trimmed.StartsWith("["))
+            {
+                disks = JsonSerializer.Deserialize<List<PhysicalDiskRecord>>(trimmed, options);
+            }
+            else
+            {
+                var single = JsonSerializer.Deserialize<PhysicalDiskRecord>(trimmed, options);
+                disks = single != null ? new List<PhysicalDiskRecord> { single } : null;
+            }
+
+            if (disks == null) return;
+
+            foreach (var d in disks)
+            {
+                if (d == null || string.IsNullOrWhiteSpace(d.DeviceId)) continue;
+                map[d.DeviceId!] = d;
+                if (!string.IsNullOrWhiteSpace(d.SerialNumber)) map[d.SerialNumber!] = d;
+            }
+        }
+        catch (Exception ex)
+        {
+            try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "reliability_debug.log"),
+                $"ParsePhysicalDisksJson FAILED: {ex.Message} | JSON head={(json.Length > 200 ? json[..200] : json)}{Environment.NewLine}"); } catch { }
+        }
+    }
+
+    private sealed class ReliabilityRecord
+    {
+        [JsonPropertyName("DeviceId")] public string? DeviceId { get; set; }
+        [JsonPropertyName("Temperature")] public long Temperature { get; set; }
+        [JsonPropertyName("Wear")] public long Wear { get; set; }
+        [JsonPropertyName("PowerOnHours")] public long PowerOnHours { get; set; }
+        [JsonPropertyName("ReadErrorsTotal")] public long ReadErrorsTotal { get; set; }
+        [JsonPropertyName("WriteErrorsTotal")] public long WriteErrorsTotal { get; set; }
+        [JsonPropertyName("StartStopCycleCount")] public long StartStopCycleCount { get; set; }
+        [JsonPropertyName("LoadUnloadCycleCount")] public long LoadUnloadCycleCount { get; set; }
+    }
+
+    private static void ApplyReliabilityJson(string json, Dictionary<string, PhysicalDiskRecord> map)
+    {
+        try
+        {
+            var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+            List<ReliabilityRecord>? rels;
+            var trimmed = json.Trim();
+            if (trimmed.StartsWith("["))
+            {
+                rels = JsonSerializer.Deserialize<List<ReliabilityRecord>>(trimmed, options);
+            }
+            else
+            {
+                var single = JsonSerializer.Deserialize<ReliabilityRecord>(trimmed, options);
+                rels = single != null ? new List<ReliabilityRecord> { single } : null;
+            }
+
+            if (rels == null) return;
+
+            foreach (var r in rels)
+            {
+                if (r == null || string.IsNullOrWhiteSpace(r.DeviceId)) continue;
+                if (map.TryGetValue(r.DeviceId!, out var rec))
+                {
+                    rec.Temperature = r.Temperature > 0 ? (uint)r.Temperature : null;
+                    rec.Wear = (r.Wear >= 0 && r.Wear <= 100) ? (byte)r.Wear : null;
+                    rec.PowerOnHours = r.PowerOnHours > 0 ? (ulong)r.PowerOnHours : null;
+                    rec.ReadErrorsTotal = r.ReadErrorsTotal > 0 ? (ulong)r.ReadErrorsTotal : null;
+                    rec.WriteErrorsTotal = r.WriteErrorsTotal > 0 ? (ulong)r.WriteErrorsTotal : null;
+                    rec.StartStopCycleCount = r.StartStopCycleCount > 0 ? (uint)r.StartStopCycleCount : null;
+                    rec.LoadUnloadCycleCount = r.LoadUnloadCycleCount > 0 ? (uint)r.LoadUnloadCycleCount : null;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "reliability_debug.log"),
+                $"ApplyReliabilityJson FAILED: {ex.Message} | JSON head={(json.Length > 200 ? json[..200] : json)}{Environment.NewLine}"); } catch { }
+        }
     }
 }
